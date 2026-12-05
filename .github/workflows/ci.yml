@@ -1,0 +1,35 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: CLI test suite
+        env:
+          OC_MCP_NO_RELOAD: "1"
+        run: python3 tests/test_oc_mcp.py
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Type-check the plugin
+        run: |
+          npm install --no-save typescript@5 @types/node >/dev/null 2>&1
+          npx tsc --noEmit --strict --target es2022 --module commonjs \
+            --types node plugin/activator-core.ts plugin/mcp-activator.ts
+
+      - name: Plugin smoke test
+        env:
+          OC_MCP_NO_RELOAD: "1"
+        run: bun tests/activator_smoke.mjs
