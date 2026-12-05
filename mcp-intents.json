@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "servers": {
+    "enigma-memory": {
+      "tools": ["remember", "search_notes", "memory_context", "read_note", "recent_notes", "graph_neighbors"],
+      "keywords": ["memory", "pamet", "pamatuj", "vault", "poznamk", "note", "vzpomen", "dohledej", "wikilink", "graf", "kontext"]
+    },
+    "context7": {
+      "tools": ["resolve-library-id", "get-library-docs"],
+      "keywords": ["dokumentac", "documentation", "docs", "knihovn", "library", "api", "verze", "changelog", "framework"]
+    },
+    "scrapling": {
+      "tools": ["make_request", "browser_fetch_once", "browser_actions", "browser_extract", "list_sessions"],
+      "keywords": ["scrape", "scrapuj", "clanek", "article", "stahn", "download", "html", "research", "vyzkum", "zdroj", "webu", "web"]
+    },
+    "github": {
+      "tools": ["create_pull_request", "list_issues", "create_issue", "get_file_contents", "search_code", "merge_pull_request"],
+      "keywords": ["github", "repo", "issue", "pull", "request", "commit", "branch", "review", "release", "workflow", "action", "ci", "vetev", "sloucit", "merge", "zaloz", "pr"]
+    },
+    "packet-tracer": {
+      "tools": ["add_device", "create_vlan", "configure_router", "show_topology"],
+      "keywords": ["cisco", "router", "switch", "vlan", "network", "topolog", "ios", "subnet", "dhcp", "smerovac", "prepinac", "sit", "packet", "tracer"]
+    },
+    "playwright": {
+      "tools": ["browser_navigate", "browser_click", "browser_screenshot", "browser_type"],
+      "keywords": ["prohliz", "stran", "browser", "page", "screenshot", "vyfot", "klikni", "formular", "login", "prihlas", "url", "site", "react", "js", "navigate", "otevr"]
+    },
+    "mcp-shodan": {
+      "tools": ["shodan_host_lookup", "shodan_search"],
+      "keywords": ["shodan", "ip", "port", "vulnerab", "zraniteln", "scan", "skenuj", "host", "intel", "cve", "expose", "otevrene"]
+    },
+    "seznam": {
+      "tools": ["list_messages", "send_email", "search_mail"],
+      "keywords": ["email", "mail", "inbox", "smtp", "imap", "seznam", "message", "send", "posli", "schrank", "zprav", "napis"]
+    },
+    "rust-anything": {
+      "tools": ["rust_eval", "cargo_check"],
+      "keywords": ["rust", "port", "rewrite", "cargo", "crate", "borrow", "lifetime", "prepis", "portuj", "preved", "skript", "program"]
+    },
+    "after-effects": {
+      "tools": ["create_composition", "add_effect"],
+      "keywords": ["after", "effects", "kompozic", "effect", "efekt", "animac", "animation", "video", "keyframe", "ae"]
+    },
+    "postgame": {
+      "tools": ["analyze_game", "stockfish_eval"],
+      "keywords": ["chess", "sach", "parti", "stockfish", "analyz", "blunder", "opening", "elo", "acpl", "tah", "figur"]
+    },
+    "sandbox-mcp": {
+      "tools": ["run_code"],
+      "keywords": ["sandbox", "isolate", "izolovan", "untrusted", "container", "bezpecne", "spustit", "kod"]
+    }
+  }
+}
