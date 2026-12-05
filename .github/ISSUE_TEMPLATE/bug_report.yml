@@ -1,0 +1,48 @@
+name: Bug report
+description: Something in oc-mcp, the plugin or the installer misbehaved
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks. Please run `oc-mcp doctor --json` and `oc-mcp status --json` first — they answer
+        most questions about hidden vs connected vs stopped servers.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      placeholder: "`oc-mcp on github` said ready but the tools never appeared"
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: oc-mcp version
+      description: output of `oc-mcp --version`
+      placeholder: oc-mcp 3.1.0
+    validations:
+      required: true
+  - type: input
+    id: opencode
+    attributes:
+      label: OpenCode version
+      placeholder: 2.4.5
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: doctor output
+      render: json
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant log lines
+      description: /tmp/oc-mcp-activator.log, `journalctl --user -u oc-mcp-reaper`, or the CLI output
+      render: text

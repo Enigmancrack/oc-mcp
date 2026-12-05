@@ -58,7 +58,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import NoReturn
 
-VERSION = "3.0.0"
+VERSION = "3.1.0"
 
 HOME = Path.home()
 CONFIG = Path(os.environ.get("OC_MCP_CONFIG") or HOME / ".config/opencode/opencode.json")
@@ -562,35 +562,69 @@ def target_servers(table: dict[str, dict]) -> list[str]:
     return names
 
 
+STOPWORDS = {
+    "a", "i", "v", "na", "do", "se", "si", "s", "z", "k", "o", "u", "ze", "ke", "po",
+    "pro", "jako", "tak", "ten", "ta", "to", "ty", "je", "jsou", "by", "aby", "nebo",
+    "the", "an", "of", "to", "in", "on", "for", "and", "or", "with", "from", "by",
+    "at", "is", "are", "be", "it", "this", "that", "your", "you", "my", "me",
+    "dej", "udelej", "chci", "potrebuju", "nejak", "prosim", "please", "make",
+}
+
+# Czech/English inflection is regular enough that a short suffix strip beats nothing.
+_SUFFIXES = ("ami", "ech", "ich", "ach", "ou", "em", "im", "ii", "y", "u", "e", "i", "a", "o")
+
+
+def stem(token: str) -> str:
+    for suffix in _SUFFIXES:
+        if len(token) > len(suffix) + 3 and token.endswith(suffix):
+            return token[: -len(suffix)]
+    return token
+
+
+def query_tokens(text: str) -> set[str]:
+    return {stem(tok) for tok in tokens(text) if tok not in STOPWORDS and len(tok) >= 3}
+
+
 def suggest(text: str, top: int = 3) -> list[tuple[str, int]]:
-    """text -> [(server, score)]: name token +3/+1, keyword +1, tool name +2."""
-    toks = set(tokens(text))
+    """text -> [(server, score)].
+
+    Weighting: exact server name 4, name word 2, intent keyword 2, keyword stem 1,
+    tool-name word 3. Ties break on tool overlap, then name.
+    """
+    toks = query_tokens(text)
     if not toks:
         return []
     table = load_intents()
-    scored: list[tuple[str, int]] = []
+    scored: list[tuple[int, int, str]] = []
     for name in target_servers(table):
         spec = table.get(name) or {}
         folded_name = fold(name)
-        name_parts = {p for p in tokens(name.replace("_", " ").replace("-", " ")) if len(p) >= 3}
-        keywords = {fold(k) for k in (spec.get("keywords") or []) if k}
+        name_parts = {stem(p) for p in tokens(name.replace("_", " ").replace("-", " ")) if len(p) >= 3}
+        keywords = {stem(fold(str(k))) for k in (spec.get("keywords") or []) if k}
         tool_parts: set[str] = set()
         for tool in spec.get("tools") or []:
-            tool_parts.update(tokens(str(tool)))
+            tool_parts.update(stem(t) for t in tokens(str(tool)) if len(t) >= 4)
         score = 0
+        tool_hits = 0
         if folded_name in toks:
-            score += 3
+            score += 4
         for tok in toks:
             if any(tok_match(tok, part) for part in name_parts):
-                score += 1
-            if any(tok_match(tok, key) for key in keywords):
-                score += 1
-            if any(tok_match(tok, part) for part in tool_parts):
                 score += 2
+            for key in keywords:
+                if tok == key:
+                    score += 2
+                elif tok_match(tok, key):
+                    score += 1
+            hits = sum(1 for part in tool_parts if tok_match(tok, part))
+            if hits:
+                score += 3 * hits
+                tool_hits += hits
         if score:
-            scored.append((name, score))
-    scored.sort(key=lambda item: (-item[1], item[0]))
-    return scored[: max(1, top)]
+            scored.append((score, tool_hits, name))
+    scored.sort(key=lambda row: (-row[0], -row[1], row[2]))
+    return [(name, score) for score, _hits, name in scored[: max(1, top)]]
+
 
 
 # ---------------------------------------------------------------- commands
@@ -1058,6 +1092,7 @@ def _add_globals(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> tuple[Parser, dict[str, argparse.ArgumentParser]]:
     parser = Parser(prog="oc-mcp", description="MCP servers connected but inactive.")
     _add_globals(parser)
+    parser.add_argument("-V", "--version", action="version", version=f"oc-mcp {VERSION}")
     subs = parser.add_subparsers(dest="command", metavar="<command>")
 
     def sub(name: str, help_text: str) -> argparse.ArgumentParser:

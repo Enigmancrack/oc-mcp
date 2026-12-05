@@ -113,6 +113,7 @@ stripped. Copy it, edit names, done.
 | `init [--always a,b] [--force]` | write the policy file |
 | `list [--short] [--json]` | servers, policy, visibility, connection, tool count |
 | `policy` | `always` vs lazy |
+| `--version` | print the version and exit |
 | `status [--json]` | live state, expiries, version |
 | `on <name...> [--ttl 30m] [--keep]` | unhide, start, wait until connected |
 | `off <name...>｜--all [--stop]` | hide (and stop, unless `--keep-running`) |
