@@ -103,6 +103,20 @@ function activeServers(): string[] | null {
 let suggestCache: { text: string; at: number; pick: ScorePick | null } | null = null
 
 /** Top suggestion from the single intent source. Cached 5 s, negative results included. */
+function settings(): any {
+  try {
+    const path = process.env.OC_MCP_SETTINGS || join(HOME, ".config/oc-mcp/config.json")
+    return JSON.parse(readFileSync(path, "utf8"))
+  } catch {
+    return {}
+  }
+}
+
+function alwaysServers(): string[] {
+  const list = settings()?.always
+  return Array.isArray(list) ? list.map(String) : []
+}
+
 function stoppedServers(): string[] {
   try {
     const cfg = JSON.parse(readFileSync(CONFIG, "utf8"))
@@ -281,6 +295,7 @@ export default {
           active: activeServers(),
           mode: current,
           pick,
+          always: alwaysServers(),
           used: [...visited],
           ttlMinutes: DEFAULT_TTL_MINUTES,
         })

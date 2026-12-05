@@ -58,7 +58,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import NoReturn
 
-VERSION = "2.0.0"
+VERSION = "3.0.0"
 
 HOME = Path.home()
 CONFIG = Path(os.environ.get("OC_MCP_CONFIG") or HOME / ".config/opencode/opencode.json")
@@ -75,12 +75,42 @@ else:
     STATE = HOME / ".local/state/oc-mcp"
 INTENTS = Path(os.environ.get("OC_MCP_INTENTS") or HOME / ".config/opencode/mcp-intents.json")
 
+# User policy — nothing here is repo-specific. Created by `oc-mcp init`.
+SETTINGS = Path(os.environ.get("OC_MCP_SETTINGS") or HOME / ".config/oc-mcp/config.json")
+SETTINGS_DEFAULTS = {
+    "version": 1,
+    "always": [],               # never hidden, never stopped
+    "ttl_minutes": 30,          # default TTL for `on`
+    "hidden_by_default": True,  # `auto` hides every server not in `always`
+    "stop_when_hidden": True,   # True = hidden servers are stopped (RAM saved); --keep-running overrides
+    "intents": None,            # path to an extra intent map, optional
+}
+
+
+def load_settings() -> dict:
+    data = dict(SETTINGS_DEFAULTS)
+    try:
+        raw = json.loads(SETTINGS.read_text())
+        if isinstance(raw, dict):
+            data.update({k: v for k, v in raw.items() if k in SETTINGS_DEFAULTS})
+    except (OSError, json.JSONDecodeError):
+        pass
+    return data
+
+
+def core() -> tuple[str, ...]:
+    """Servers that are always available, from the user config."""
+    return tuple(str(n) for n in (load_settings().get("always") or []))
+
+
+def stop_when_hidden() -> bool:
+    return bool(load_settings().get("stop_when_hidden", False))
+
 BACKUP = STATE / "backup"
 LOG = STATE / "log"
 EXPIRY = STATE / "expiry.json"
 LOCK = STATE / "lock"
 
-CORE = ("enigma-memory", "context7", "scrapling")
 TOOLS = {
     "after-effects": 20, "context7": 2, "enigma-memory": 13, "github": 92,
     "mcp-shodan": 36, "packet-tracer": 111, "playwright": 25, "postgame": 4,
@@ -193,7 +223,7 @@ def set_denied(cfg: dict, names: set[str], hidden: bool) -> list[str]:
 
 
 def policy(name: str) -> str:
-    return "core" if name in CORE else "lazy"
+    return "core" if name in core() else "lazy"
 
 
 # ---------------------------------------------------------------- locking + atomic write
@@ -479,73 +509,7 @@ def apply_cfg(names: list[str], hidden: bool, keep_running: bool = False,
 
 # ---------------------------------------------------------------- intents / suggest
 
-BUILTIN_INTENTS: dict[str, dict] = {
-    "enigma-memory": {
-        "tools": ["remember", "search_notes", "memory_context", "read_note",
-                  "recent_notes", "graph_neighbors"],
-        "keywords": ["memory", "pamet", "pamatuj", "vault", "poznamk", "note", "vzpomen",
-                     "dohledej", "wikilink", "graf", "kontext"],
-    },
-    "context7": {
-        "tools": ["resolve-library-id", "get-library-docs"],
-        "keywords": ["dokumentac", "documentation", "docs", "knihovn", "library", "api",
-                     "verze", "changelog", "framework"],
-    },
-    "scrapling": {
-        "tools": ["make_request", "browser_fetch_once", "browser_actions",
-                  "browser_extract", "list_sessions"],
-        "keywords": ["scrape", "scrapuj", "clanek", "article", "stahn", "download", "html",
-                     "research", "vyzkum", "zdroj", "webu", "web"],
-    },
-    "github": {
-        "tools": ["create_pull_request", "list_issues", "create_issue",
-                  "get_file_contents", "search_code", "merge_pull_request"],
-        "keywords": ["github", "repo", "issue", "pull", "request", "commit", "branch",
-                     "review", "release", "workflow", "action", "ci", "vetev", "sloucit",
-                     "merge", "zaloz", "pr"],
-    },
-    "packet-tracer": {
-        "tools": ["add_device", "create_vlan", "configure_router", "show_topology"],
-        "keywords": ["cisco", "router", "switch", "vlan", "network", "topolog", "ios",
-                     "subnet", "dhcp", "smerovac", "prepinac", "sit", "packet", "tracer"],
-    },
-    "playwright": {
-        "tools": ["browser_navigate", "browser_click", "browser_screenshot", "browser_type"],
-        "keywords": ["prohliz", "stran", "browser", "page", "screenshot", "vyfot", "klikni",
-                     "formular", "login", "prihlas", "url", "site", "react", "js",
-                     "navigate", "otevr"],
-    },
-    "mcp-shodan": {
-        "tools": ["shodan_host_lookup", "shodan_search"],
-        "keywords": ["shodan", "ip", "port", "vulnerab", "zraniteln", "scan", "skenuj",
-                     "host", "intel", "cve", "expose", "otevrene"],
-    },
-    "seznam": {
-        "tools": ["list_messages", "send_email", "search_mail"],
-        "keywords": ["email", "mail", "inbox", "smtp", "imap", "seznam", "message", "send",
-                     "posli", "schrank", "zprav", "napis"],
-    },
-    "rust-anything": {
-        "tools": ["rust_eval", "cargo_check"],
-        "keywords": ["rust", "port", "rewrite", "cargo", "crate", "borrow", "lifetime",
-                     "prepis", "portuj", "preved", "skript", "program"],
-    },
-    "after-effects": {
-        "tools": ["create_composition", "add_effect"],
-        "keywords": ["after", "effects", "kompozic", "effect", "efekt", "animac",
-                     "animation", "video", "keyframe", "ae"],
-    },
-    "postgame": {
-        "tools": ["analyze_game", "stockfish_eval"],
-        "keywords": ["chess", "sach", "parti", "stockfish", "analyz", "blunder", "opening",
-                     "elo", "acpl", "tah", "figur"],
-    },
-    "sandbox-mcp": {
-        "tools": ["run_code"],
-        "keywords": ["sandbox", "isolate", "izolovan", "untrusted", "container", "bezpecne",
-                     "spustit", "kod"],
-    },
-}
+BUILTIN_INTENTS: dict[str, dict] = {}
 
 
 def fold(text: str) -> str:
@@ -577,22 +541,35 @@ def load_intents() -> dict[str, dict]:
     return BUILTIN_INTENTS
 
 
+def target_servers(table: dict[str, dict]) -> list[str]:
+    """Servers from the live config, plus any extra names an intent map mentions."""
+    live, _err = try_load(CONFIG)
+    names = list(servers(live).keys())
+    names += [n for n in table if n not in names]
+    return names
+
+
 def suggest(text: str, top: int = 3) -> list[tuple[str, int]]:
-    """text -> [(server, score)]: keyword +1, tool-name +2, whole token = name +3."""
+    """text -> [(server, score)]: name token +3/+1, keyword +1, tool name +2."""
     toks = set(tokens(text))
     if not toks:
         return []
+    table = load_intents()
     scored: list[tuple[str, int]] = []
-    for name, spec in load_intents().items():
+    for name in target_servers(table):
+        spec = table.get(name) or {}
         folded_name = fold(name)
+        name_parts = {p for p in tokens(name.replace("_", " ").replace("-", " ")) if len(p) >= 3}
         keywords = {fold(k) for k in (spec.get("keywords") or []) if k}
         tool_parts: set[str] = set()
         for tool in spec.get("tools") or []:
             tool_parts.update(tokens(str(tool)))
         score = 0
+        if folded_name in toks:
+            score += 3
         for tok in toks:
-            if tok == folded_name:
-                score += 3
+            if any(tok_match(tok, part) for part in name_parts):
+                score += 1
             if any(tok_match(tok, key) for key in keywords):
                 score += 1
             if any(tok_match(tok, part) for part in tool_parts):
@@ -623,7 +600,7 @@ def cmd_list(as_json: bool, short: bool) -> int:
             "tools": TOOLS.get(name, "?"),
         })
     if as_json:
-        print(json.dumps({"core": list(CORE), "servers": rows}, indent=2))
+        print(json.dumps({"core": sorted(core()), "servers": rows}, indent=2))
         return 0
     active = [r["name"] for r in rows if r["state"] == "active"]
     off = [r["name"] for r in rows if r["state"] == "hidden"]
@@ -632,7 +609,7 @@ def cmd_list(as_json: bool, short: bool) -> int:
         print(f"off: {' '.join(off) or '-'}")
         print("activate: oc-mcp on <name> [--ttl 30m]")
         return 0
-    print(f"core active: {', '.join(CORE)}   (others connected but hidden)")
+    print(f"core active: {', '.join(core())}   (lazy servers hidden; stop them with --stop)")
     print(f"{'server':16s} {'policy':7s} {'state':7s} {'tools':>5s}  connection")
     for row in rows:
         print(f"{row['name']:16s} {row['policy']:7s} {row['state']:7s} "
@@ -678,7 +655,7 @@ def cmd_status(as_json: bool) -> int:
         "servers": len(table),
         "active": len(active),
         "hidden": len(table) - len(active),
-        "core": list(CORE),
+        "core": sorted(core()),
         "state_age": state_age,
         "connections": {n: live_map.get(n, "?") for n in table},
         "expiry": expiry_rows(expiry),
@@ -706,7 +683,7 @@ def cmd_status(as_json: bool) -> int:
 
 
 def cmd_policy() -> int:
-    print("core (active): " + ", ".join(CORE))
+    print("core (active): " + ", ".join(sorted(core())))
     print("lazy (connected, hidden): everything else — `oc-mcp on <name>`")
     return 0
 
@@ -740,6 +717,11 @@ def cmd_on(names: list[str], ttl: int | None, keep: bool, skip: bool, quiet: boo
     return 0
 
 
+def should_keep_running(explicit_stop: bool = False) -> bool:
+    """Hidden servers stay connected unless the user asked to stop them."""
+    return not (explicit_stop or stop_when_hidden())
+
+
 def cmd_off(names: list[str], all_lazy: bool, skip: bool, quiet: bool,
             keep_running: bool = False) -> int:
     live, err = try_load(CONFIG)
@@ -750,7 +732,8 @@ def cmd_off(names: list[str], all_lazy: bool, skip: bool, quiet: bool,
         names = [n for n in table if policy(n) != "core"]
     if not names:
         fail("usage: oc-mcp off <name> | --all")
-    apply_cfg(names, True, keep_running, skip, quiet, expiry={n: None for n in names})
+    apply_cfg(names, True, should_keep_running(keep_running), skip, quiet,
+              expiry={n: None for n in names})
     return 0
 
 
@@ -760,9 +743,27 @@ def cmd_auto(skip: bool, quiet: bool, keep_running: bool = False) -> int:
         fail(f"invalid JSON in {CONFIG}: {err}", 4)
     names = [n for n in servers(live) if policy(n) != "core"]
     if names:
-        apply_cfg(names, True, keep_running, skip, quiet, expiry={n: None for n in names})
+        apply_cfg(names, True, should_keep_running(keep_running), skip, quiet,
+                  expiry={n: None for n in names})
     elif not quiet:
         print("no change")
+    return 0
+
+
+def cmd_init(always: str = "", force: bool = False) -> int:
+    """Write the user policy file; no server names are hardcoded anywhere."""
+    if SETTINGS.exists() and not force:
+        print(f"exists: {SETTINGS} (use --force to overwrite)")
+    else:
+        names = [n.strip() for n in always.split(",") if n.strip()]
+        data = dict(SETTINGS_DEFAULTS)
+        data["always"] = names
+        SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+        SETTINGS.write_text(json.dumps(data, indent=2) + "\n")
+        print(f"wrote {SETTINGS}")
+    print("next: `oc-mcp auto` hides every server that is not in `always`")
+    print("      hidden servers stay connected (tools off) unless stop_when_hidden=true")
+    print("      optional intent map: set \"intents\" to a JSON file (see intents/example.json)")
     return 0
 
 
@@ -952,7 +953,7 @@ def cmd_reap(skip: bool, quiet: bool) -> int:
         gone = [n for n in tx.expiry if n not in tx.table]
         for name in expired:
             if not is_denied(tx.rules, name):
-                tx.hide([name])
+                tx.hide([name], stop=stop_when_hidden())
         if expired or gone:
             tx.set_expiry({n: None for n in expired + gone})
         changed = sorted(set(tx.notes))
@@ -1063,9 +1064,19 @@ def build_parser() -> tuple[Parser, dict[str, argparse.ArgumentParser]]:
     sp = sub("off", "hide servers and stop them (--keep-running to leave connected)")
     sp.add_argument("names", nargs="*", metavar="name")
     sp.add_argument("--all", action="store_true", dest="all_lazy")
-    sp.add_argument("--keep-running", action="store_true")
-    sp = sub("auto", "hide and stop everything that is not core")
-    sp.add_argument("--keep-running", action="store_true")
+    sp.add_argument("--stop", action="store_true",
+                    help="also stop the process (frees RAM, cold start 3-15 s)")
+    sp.add_argument("--keep-running", action="store_true",
+                    help="deprecated, staying connected is now the default")
+    sp = sub("auto", "hide every server that is not in `always` (connected by default)")
+    sp = sub("init", "write the user policy file (always[], ttl, stop_when_hidden)")
+    sp.add_argument("--always", default="", metavar="a,b",
+                    help="servers that stay visible and running")
+    sp.add_argument("--force", action="store_true")
+    sp.add_argument("--stop", action="store_true",
+                    help="also stop the process (frees RAM, cold start 3-15 s)")
+    sp.add_argument("--keep-running", action="store_true",
+                    help="deprecated, staying connected is now the default")
     sp = sub("suggest", "ranked servers for a task")
     sp.add_argument("text", nargs="*", metavar="text")
     sp.add_argument("--top", type=int, default=3, metavar="N")
@@ -1131,14 +1142,16 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_policy()
     if cmd == "status":
         return cmd_status(args.json)
+    if cmd == "init":
+        return cmd_init(args.always, bool(args.force))
     if cmd == "on":
         ttl = parse_ttl(args.ttl) if args.ttl else DEFAULT_TTL
         return cmd_on(list(args.names), ttl, bool(args.keep), skip, quiet)
     if cmd == "off":
         return cmd_off(list(args.names), bool(args.all_lazy), skip, quiet,
-                       bool(getattr(args, "keep_running", False)))
+                       bool(getattr(args, "stop", False)))
     if cmd == "auto":
-        return cmd_auto(skip, quiet, bool(getattr(args, "keep_running", False)))
+        return cmd_auto(skip, quiet, bool(getattr(args, "stop", False)))
     if cmd == "suggest":
         if args.top < 1:
             fail("--top must be >= 1")

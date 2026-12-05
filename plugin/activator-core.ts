@@ -15,7 +15,8 @@ export type ActivationMode = "auto" | "hint" | "off"
 export type ActivationAction = "activate" | "hint" | "skip"
 
 /** Always active, never worth activating: they are what the session already runs on. */
-export const CORE_SERVERS: readonly string[] = ["enigma-memory", "context7", "scrapling"]
+/** Fallback when no user policy file exists. The real list comes from settings "always". */
+export const CORE_SERVERS: readonly string[] = []
 
 /** A keyword hit is +1, so 2 means at least two independent signals. */
 export const SCORE_FLOOR = 2
@@ -36,6 +37,8 @@ export interface DecideInput {
   mode?: string | null
   /** Top suggestion from `oc-mcp suggest --json --top 1`. */
   pick?: ScorePick | null
+  /** User policy: servers that always stay available (never activated/hidden). */
+  always?: readonly string[]
   /** Servers already activated in this session. */
   used?: readonly string[]
   ttlMinutes?: number
@@ -110,7 +113,8 @@ export function decideActivation(input: DecideInput): ActivationDecision {
     if (!server) return skip("no-pick")
     if (score < SCORE_FLOOR) return skip("low-score", score)
 
-    if (CORE_SERVERS.includes(server)) return skip("core-server", score)
+    const always = Array.isArray(input.always) ? input.always : CORE_SERVERS
+  if (always.includes(server)) return skip("core-server", score)
     if (active.includes(server)) return skip("already-active", score)
 
     const used = Array.isArray(input?.used) ? input.used : []

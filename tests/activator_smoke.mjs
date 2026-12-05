@@ -25,8 +25,13 @@ const manifestPath = join(root, "manifest.json") // deliberately absent: `on` mu
 const stateDir = join(root, "state")
 const offFile = join(root, "mcp-activator.off")
 const logPath = join(root, "activator.log")
+const settingsPath = join(root, "oc-mcp-config.json")
 
 mkdirSync(stateDir, { recursive: true })
+writeFileSync(
+  settingsPath,
+  `${JSON.stringify({ version: 1, always: ["enigma-memory"], ttl_minutes: 30 }, null, 2)}\n`,
+)
 writeFileSync(
   configPath,
   `${JSON.stringify(
@@ -54,7 +59,8 @@ Object.assign(process.env, {
   OC_MCP_MANIFEST: manifestPath,
   OC_MCP_STATE: stateDir,
   OC_MCP_NO_RELOAD: "1",
-  OC_MCP_INTENTS: join(REPO, "mcp-intents.json"),
+  OC_MCP_INTENTS: join(REPO, "intents/cs-en.json"),
+  OC_MCP_SETTINGS: settingsPath,
   OC_MCP_BIN: BIN,
   MCP_ACTIVATOR_SYNC: "1",
   MCP_ACTIVATOR: "auto",
@@ -117,8 +123,13 @@ async function turn(sessionID, text) {
 console.log("case 1: auto activates the hidden server")
 check(hooks.has("prompt") && hooks.has("context"), "registers prompt + context hooks")
 check(
-  decideActivation({ text: "x", active: [], mode: "auto", pick: { server: "enigma-memory", score: 9 } }).action ===
-    "skip",
+  decideActivation({
+    text: "x",
+    active: [],
+    always: ["enigma-memory"],
+    mode: "auto",
+    pick: { server: "enigma-memory", score: 9 },
+  }).action === "skip",
   "core server is never activated",
 )
 const autoLines = await turn("s-auto", "vytvoř pull request na githubu")

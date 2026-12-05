@@ -30,7 +30,7 @@ BIN = Path(os.environ.get("OC_MCP_BIN") or REPO / "oc-mcp").resolve()
 SERVERS = ["enigma-memory", "context7", "scrapling", "seznam", "sandbox-mcp", "github",
            "postgame", "after-effects", "packet-tracer", "playwright", "mcp-shodan",
            "rust-anything"]
-INTENTS = REPO / "mcp-intents.json"
+INTENTS = REPO / "intents" / "cs-en.json"
 FAKE_OPCODE = """#!/bin/sh
 if [ "$1" = "mcp" ] && [ "$2" = "list" ]; then
   for s in %s; do
@@ -65,7 +65,7 @@ def load_module(path: Path = BIN):
 
 M = load_module()
 
-_GLOBALS = ("CONFIG", "MANIFEST", "STATE", "BACKUP", "LOG", "EXPIRY", "LOCK", "INTENTS")
+_GLOBALS = ("CONFIG", "MANIFEST", "STATE", "BACKUP", "LOG", "EXPIRY", "LOCK", "INTENTS", "SETTINGS")
 _ORIG = {name: getattr(M, name) for name in _GLOBALS}
 _ORIG_LIVE_STATE = M.live_state
 _ORIG_RELOAD = M.reload_engine
@@ -84,6 +84,9 @@ def write_pair(live: Path, manifest: Path, cfg: dict | None = None) -> None:
     manifest.write_text(json.dumps({"config": cfg}, indent=2) + "\n")
 
 
+CORE_SERVERS = ["enigma-memory", "context7", "scrapling"]
+
+
 class ModuleBase(unittest.TestCase):
     """Points every module global at a throwaway dir and neutralises the engine."""
 
@@ -100,7 +103,10 @@ class ModuleBase(unittest.TestCase):
             "CONFIG": self.live, "MANIFEST": self.manifest, "STATE": self.state,
             "BACKUP": self.backup, "LOG": self.state / "log",
             "EXPIRY": self.state / "expiry.json", "LOCK": self.state / "lock",
+            "SETTINGS": self.base / "oc-mcp-config.json",
         }.items():
+            if name == "SETTINGS":
+                Path(value).write_text(json.dumps({"always": CORE_SERVERS}))
             setattr(M, name, value)
         setattr(M, "live_state", lambda timeout=15.0: {n: "connected" for n in SERVERS})
         setattr(M, "reload_engine", lambda skip: None)
@@ -164,11 +170,12 @@ class SuggestTests(unittest.TestCase):
         print(f"\nsuggest accuracy: {100.0 * (len(self.CASES) - len(misses)) / len(self.CASES):.0f} %"
               f" ({len(self.CASES) - len(misses)}/{len(self.CASES)})")
 
-    def test_top1_accuracy_builtin_fallback(self):
-        """Same 12/12 when mcp-intents.json is missing -> built-in map."""
+    def test_generic_match_without_intents(self):
+        """No intent map: server and tool names alone must still match."""
         with tempfile.TemporaryDirectory() as tmp:
             setattr(M, "INTENTS", Path(tmp) / "absent-intents.json")
-            self.assertEqual(self._accuracy(), [])
+            self.assertEqual(M.suggest("otevri github a issue")[0][0], "github")
+            self.assertEqual(M.suggest("git checkout"), [])
 
     def test_empty_query(self):
         setattr(M, "INTENTS", INTENTS)
@@ -184,10 +191,10 @@ class SuggestTests(unittest.TestCase):
 
 class RuleEngineTests(ModuleBase):
     def test_auto_hides_lazy_keeps_core(self):
-        M.apply_cfg([n for n in SERVERS if n not in M.CORE], True, False, True, True)
+        M.apply_cfg([n for n in SERVERS if n not in M.core()], True, False, True, True)
         rules = self.live_data()["permissions"]
         self.assertEqual(len([r for r in rules if r["effect"] == "deny"]), 9)
-        for core in M.CORE:
+        for core in M.core():
             self.assertFalse(M.is_denied(rules, core))
         for lazy in ("github", "playwright", "packet-tracer"):
             self.assertTrue(M.is_denied(rules, lazy))
@@ -336,6 +343,8 @@ class CliBase(unittest.TestCase):
         (fake / "opencode").chmod(0o755)
         (fake / "systemctl").write_text(FAKE_SYSTEMCTL)
         (fake / "systemctl").chmod(0o755)
+        (self.base / "oc-mcp-config.json").write_text(
+            json.dumps({"always": CORE_SERVERS}))
         env = dict(os.environ)
         env.update({
             "OC_MCP_NO_RELOAD": "1",
@@ -343,6 +352,7 @@ class CliBase(unittest.TestCase):
             "OC_MCP_MANIFEST": str(self.manifest),
             "OC_MCP_STATE": str(self.state),
             "OC_MCP_INTENTS": str(INTENTS),
+            "OC_MCP_SETTINGS": str(self.base / "oc-mcp-config.json"),
             "OC_MCP_REAPER_UNIT": str(self.base / "no-reaper.timer"),
             "PATH": f"{fake}{os.pathsep}{env.get('PATH', '')}",
         })
@@ -415,7 +425,7 @@ class CliSurfaceTests(CliBase):
     def test_policy_lists_core(self):
         res = self.run_cli("policy")
         self.assertEqual(res.returncode, 0)
-        for core in M.CORE:
+        for core in M.core():
             self.assertIn(core, res.stdout)
 
     def test_list_short(self):
@@ -426,7 +436,7 @@ class CliSurfaceTests(CliBase):
 
     def test_list_json(self):
         data = self.assert_json(self.run_cli("list", "--json"))
-        self.assertEqual(data["core"], list(M.CORE))
+        self.assertEqual(data["core"], sorted(M.core()))
         rows = {row["name"]: row for row in data["servers"]}
         self.assertEqual(len(rows), len(SERVERS))
         self.assertEqual(rows["github"]["state"], "active")

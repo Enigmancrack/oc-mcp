@@ -1,6 +1,6 @@
 [Unit]
 Description=oc-mcp reaper — hide MCP servers whose activation TTL expired
-Documentation=file://%h/projekty/oc-mcp/README.md
+Documentation=https://github.com/Enigmancrack/oc-mcp
 After=default.target
 
 [Service]
