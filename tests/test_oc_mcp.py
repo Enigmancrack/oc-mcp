@@ -212,8 +212,12 @@ class RuleEngineTests(ModuleBase):
         M.apply_cfg(["github"], False, False, True, True)
         self.assertNotIn("disabled", self.live_data()["mcp"]["servers"]["github"])
 
-    def test_off_keeps_connected(self):
+    def test_off_stops_server(self):
         M.apply_cfg(["github"], True, False, True, True)
+        self.assertTrue(self.live_data()["mcp"]["servers"]["github"]["disabled"])
+
+    def test_off_keep_running_stays_connected(self):
+        M.apply_cfg(["github"], True, True, True, True)
         self.assertNotIn("disabled", self.live_data()["mcp"]["servers"]["github"])
 
     def test_foreign_rules_preserved(self):

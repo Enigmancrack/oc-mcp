@@ -18,9 +18,9 @@ lazy   (hidden by rule)  everything else, until `oc-mcp on <name>`
 
 ```bash
 oc-mcp list --short                  # what is active / hidden / connected
-oc-mcp on github                     # activate, TTL 30m (default), ready < 2 s
+oc-mcp on github                     # activate, TTL 30m (default), cold start 3-15 s
 oc-mcp suggest "prohlížeč"           # which server for this task (ranked, offline)
-oc-mcp off github                    # hide again (connection stays)
+oc-mcp off github                    # hide and stop (frees RAM)
 oc-mcp status                        # live state + expiry entries + age
 oc-mcp doctor                        # consistency check, rc=1 only on real problems
 ```
@@ -44,8 +44,8 @@ GLOBAL: --config PATH --manifest PATH --state-dir PATH --no-reload -q/--quiet
 | `policy` | core vs lazy, rc=0 |
 | `status [--json]` | live state + expiry entries + age + version |
 | `on <name...> [--ttl 30m] [--keep]` | remove deny rule, reload, poll until connected; **default ttl 30m**; `--keep` = no expiry |
-| `off <name...>｜--all` | add deny rule, cancel expiry; never touches `disabled` |
-| `auto` | hide everything that is not core |
+| `off <name...>｜--all` | deny rule + `disabled=true` (non-core) + cancel expiry; `--keep-running` keeps it connected |
+| `auto` | hide and stop everything that is not core |
 | `suggest <text...> [--top N] [--json]` | ranked servers; N default 3 |
 | `doctor [--json]` | consistency check, rc=1 only on real problems |
 | `stats [--days N]` | activation counts from the log |

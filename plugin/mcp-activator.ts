@@ -103,6 +103,17 @@ function activeServers(): string[] | null {
 let suggestCache: { text: string; at: number; pick: ScorePick | null } | null = null
 
 /** Top suggestion from the single intent source. Cached 5 s, negative results included. */
+function stoppedServers(): string[] {
+  try {
+    const cfg = JSON.parse(readFileSync(CONFIG, "utf8"))
+    return Object.entries(cfg?.mcp?.servers ?? {})
+      .filter(([, spec]) => (spec as any)?.disabled === true)
+      .map(([name]) => name)
+  } catch {
+    return []
+  }
+}
+
 function suggest(text: string): ScorePick | null {
   const now = Date.now()
   if (suggestCache && suggestCache.text === text && now - suggestCache.at < CACHE_MS) return suggestCache.pick
@@ -287,6 +298,14 @@ export default {
 
         const server = String(decision.server)
         if (CORE_SERVERS.includes(server)) return // defence in depth; core never activates
+        if (stoppedServers().includes(server)) {
+          event.system.push({
+            type: "text",
+            text: `[mcp-activator] ${server} je zastavený — spusť \`oc-mcp on ${server}\` (~3-15 s).`,
+          })
+          logDecision(current, turn.text, pick, "hint:stopped", 0)
+          return
+        }
         // Push the line *before* activating: `oc-mcp on` rewrites opencode.json, the
         // engine reloads, and this plugin may be torn down before it could log again.
         if (decision.line) event.system.push({ type: "text", text: decision.line })

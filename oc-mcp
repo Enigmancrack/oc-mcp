@@ -90,7 +90,7 @@ DEFAULT_TTL = 30 * 60
 LOCK_ATTEMPTS = 50
 LOCK_DELAY = 0.1
 READY_INTERVAL = 0.25
-READY_BUDGET = 10.0
+READY_BUDGET = 25.0
 EXPIRED_GRACE = 300
 LOG_ROTATE = 1024 * 1024
 BACKUP_MAX_AGE = 30 * 86400
@@ -393,8 +393,16 @@ class Tx:
         cfg = self.manifest.get("config")
         return cfg if isinstance(cfg, dict) else None
 
-    def hide(self, names: list[str]) -> None:
+    def hide(self, names: list[str], stop: bool = True) -> None:
         changed = set_denied(self.live, set(names), True)
+        if stop:
+            for name in names:
+                if policy(name) == "core":
+                    continue
+                spec = self.table.get(name)
+                if isinstance(spec, dict) and spec.get("disabled") is not True:
+                    spec["disabled"] = True
+                    changed.append(f"stop {name}")
         if changed:
             self.rules_changed = True
             self.notes += changed
@@ -438,11 +446,12 @@ class Tx:
         return self.rules_changed
 
 
-def apply_cfg(names: list[str], hidden: bool, disconnect: bool = False,
+def apply_cfg(names: list[str], hidden: bool, keep_running: bool = False,
               skip: bool = False, quiet: bool = False,
               expiry: dict[str, int | None] | None = None) -> list[str]:
-    """Apply hide/show for `names` under one lock. `disconnect` is ignored (kept for
-    call compatibility: the tool never writes mcp.servers.*.disabled)."""
+    """Apply hide/show for `names` under one lock. Hiding also sets
+    `mcp.servers.<name>.disabled = true` (non-core) so the engine stops the
+    process; `--keep-running` keeps it connected and only removes the tools."""
     with state_lock():
         tx = Tx()
         table = tx.table
@@ -454,7 +463,7 @@ def apply_cfg(names: list[str], hidden: bool, disconnect: bool = False,
             if core_hit:
                 fail(f"core server cannot be hidden: {', '.join(core_hit)}")
         if hidden:
-            tx.hide(names)
+            tx.hide(names, stop=not keep_running)
         else:
             tx.show(names)
         if expiry is not None:
@@ -731,7 +740,8 @@ def cmd_on(names: list[str], ttl: int | None, keep: bool, skip: bool, quiet: boo
     return 0
 
 
-def cmd_off(names: list[str], all_lazy: bool, skip: bool, quiet: bool) -> int:
+def cmd_off(names: list[str], all_lazy: bool, skip: bool, quiet: bool,
+            keep_running: bool = False) -> int:
     live, err = try_load(CONFIG)
     if err:
         fail(f"invalid JSON in {CONFIG}: {err}", 4)
@@ -740,17 +750,17 @@ def cmd_off(names: list[str], all_lazy: bool, skip: bool, quiet: bool) -> int:
         names = [n for n in table if policy(n) != "core"]
     if not names:
         fail("usage: oc-mcp off <name> | --all")
-    apply_cfg(names, True, False, skip, quiet, expiry={n: None for n in names})
+    apply_cfg(names, True, keep_running, skip, quiet, expiry={n: None for n in names})
     return 0
 
 
-def cmd_auto(skip: bool, quiet: bool) -> int:
+def cmd_auto(skip: bool, quiet: bool, keep_running: bool = False) -> int:
     live, err = try_load(CONFIG)
     if err:
         fail(f"invalid JSON in {CONFIG}: {err}", 4)
     names = [n for n in servers(live) if policy(n) != "core"]
     if names:
-        apply_cfg(names, True, False, skip, quiet, expiry={n: None for n in names})
+        apply_cfg(names, True, keep_running, skip, quiet, expiry={n: None for n in names})
     elif not quiet:
         print("no change")
     return 0
@@ -1050,10 +1060,12 @@ def build_parser() -> tuple[Parser, dict[str, argparse.ArgumentParser]]:
     sp.add_argument("names", nargs="+", metavar="name")
     sp.add_argument("--ttl", metavar="30m", dest="ttl")
     sp.add_argument("--keep", action="store_true", help="no expiry")
-    sp = sub("off", "hide servers (connection stays)")
+    sp = sub("off", "hide servers and stop them (--keep-running to leave connected)")
     sp.add_argument("names", nargs="*", metavar="name")
     sp.add_argument("--all", action="store_true", dest="all_lazy")
-    sub("auto", "hide everything that is not core")
+    sp.add_argument("--keep-running", action="store_true")
+    sp = sub("auto", "hide and stop everything that is not core")
+    sp.add_argument("--keep-running", action="store_true")
     sp = sub("suggest", "ranked servers for a task")
     sp.add_argument("text", nargs="*", metavar="text")
     sp.add_argument("--top", type=int, default=3, metavar="N")
@@ -1123,9 +1135,10 @@ def main(argv: list[str] | None = None) -> int:
         ttl = parse_ttl(args.ttl) if args.ttl else DEFAULT_TTL
         return cmd_on(list(args.names), ttl, bool(args.keep), skip, quiet)
     if cmd == "off":
-        return cmd_off(list(args.names), bool(args.all_lazy), skip, quiet)
+        return cmd_off(list(args.names), bool(args.all_lazy), skip, quiet,
+                       bool(getattr(args, "keep_running", False)))
     if cmd == "auto":
-        return cmd_auto(skip, quiet)
+        return cmd_auto(skip, quiet, bool(getattr(args, "keep_running", False)))
     if cmd == "suggest":
         if args.top < 1:
             fail("--top must be >= 1")
