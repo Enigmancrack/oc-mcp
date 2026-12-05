@@ -1,0 +1,12 @@
+[Unit]
+Description=oc-mcp reaper — hide MCP servers whose activation TTL expired
+Documentation=file://%h/projekty/oc-mcp/README.md
+After=default.target
+
+[Service]
+Type=oneshot
+# reap = hide expired activations (idempotent, no reload when nothing expired)
+ExecStart=%h/.local/bin/oc-mcp reap
+# prune = rotate the log above 1 MiB, drop backups older than 30 days
+ExecStart=%h/.local/bin/oc-mcp prune
+Nice=10

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""oc-mcp — MCP servers connected but inactive; the model activates them on request.
+"""oc-mcp v2 — MCP servers connected but inactive; the model activates them on request.
 
 Every configured server stays CONNECTED (process up, no start latency). Context cost is
 removed with a permission rule instead of `disabled`: `<server>_*` -> deny hides all of
@@ -12,26 +12,39 @@ Policy (`oc-mcp auto`, idempotent):
   lazy   — connected but hidden: everything else, until `oc-mcp on <name>`
 
 Commands:
-  oc-mcp list                     table: policy, connection, active/hidden, tools
-  oc-mcp on <name> [--ttl 30m] [--keep]
-                                 activate (visible tools); auto-hide 45m by default,
-                                 --keep = stay active for the session
-  oc-mcp doctor                  consistency: connections, leftover TTL timers, drift
-  oc-mcp off <name> | --all       hide (connection stays)
-  oc-mcp auto                     apply the policy above
-  oc-mcp disconnect <name>|--all  same as off (kept for compatibility)
-  oc-mcp connect <name>|--all     start a disconnected server
-  oc-mcp policy | status --json
+  oc-mcp help [cmd]                usage (rc=0; unknown cmd -> rc=2)
+  oc-mcp list [--short] [--json]    table: policy, state, tools, connection
+  oc-mcp policy                     core vs lazy
+  oc-mcp status [--json]            live state + expiry entries + version
+  oc-mcp on <name...> [--ttl 30m] [--keep]
+                                   activate (visible tools) + expiry entry; default 30m,
+                                   --keep = no expiry
+  oc-mcp off <name...> | --all      hide (connection stays), cancel expiry
+  oc-mcp auto                       apply the policy above
+  oc-mcp suggest <text...> [--top N] [--json]
+                                   ranked servers from mcp-intents.json (diacritics folded)
+  oc-mcp doctor [--json]            consistency check; rc=1 only on real problems
+  oc-mcp stats [--days N] [--json]  activation counts from the log
+  oc-mcp reap                       hide servers whose expiry passed (idempotent)
+  oc-mcp prune                      rotate log > 1 MiB, drop backups older than 30 d
+
+`connect` / `disconnect` are gone (rc=2 with a hint): the design keeps every server
+connected, so there is nothing to connect — use `on` / `off`.
 
 The rule list is written to BOTH the live config and doctrine/manifest.json, so
-`oc-heal` / `opencode-doctrine apply` do not revert it. Backup:
-~/.local/state/oc-mcp/backup/. Log: ~/.local/state/oc-mcp/log.
+`oc-heal` / `opencode-doctrine apply` do not revert it. Every read-modify-write runs
+under one flock; both files are written through a same-directory tmp + os.replace.
+Backup: ~/.local/state/oc-mcp/backup/. Log: ~/.local/state/oc-mcp/log.
+Expiry: ~/.local/state/oc-mcp/expiry.json. Lock: ~/.local/state/oc-mcp/lock.
 
-Env: OC_MCP_CONFIG, OC_MCP_MANIFEST, OC_MCP_NO_RELOAD=1.
+Env: OC_MCP_CONFIG, OC_MCP_MANIFEST, OC_MCP_STATE, OC_MCP_INTENTS, OC_MCP_NO_RELOAD=1.
+Exit: 0 ok · 1 doctor problems · 2 usage/unknown · 3 lock busy · 4 config error.
 """
 
 from __future__ import annotations
 
+import argparse
+import fcntl
 import json
 import os
 import re
@@ -39,18 +52,33 @@ import shutil
 import subprocess
 import sys
 import time
+import unicodedata
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import NoReturn
 
+VERSION = "2.0.0"
+
 HOME = Path.home()
-CONFIG = Path(os.environ.get("OC_MCP_CONFIG", HOME / ".config/opencode/opencode.json"))
+CONFIG = Path(os.environ.get("OC_MCP_CONFIG") or HOME / ".config/opencode/opencode.json")
 MANIFEST = Path(
-    os.environ.get("OC_MCP_MANIFEST", HOME / ".config/opencode/doctrine/manifest.json")
+    os.environ.get("OC_MCP_MANIFEST") or HOME / ".config/opencode/doctrine/manifest.json"
 )
-STATE = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local/state")) / "oc-mcp"
+_STATE_OVERRIDE = os.environ.get("OC_MCP_STATE")
+_STATE_HOME = os.environ.get("XDG_STATE_HOME")
+if _STATE_OVERRIDE:
+    STATE = Path(_STATE_OVERRIDE)
+elif _STATE_HOME:
+    STATE = Path(_STATE_HOME) / "oc-mcp"
+else:
+    STATE = HOME / ".local/state/oc-mcp"
+INTENTS = Path(os.environ.get("OC_MCP_INTENTS") or HOME / ".config/opencode/mcp-intents.json")
+
 BACKUP = STATE / "backup"
 LOG = STATE / "log"
+EXPIRY = STATE / "expiry.json"
+LOCK = STATE / "lock"
 
 CORE = ("enigma-memory", "context7", "scrapling")
 TOOLS = {
@@ -58,23 +86,47 @@ TOOLS = {
     "mcp-shodan": 36, "packet-tracer": 111, "playwright": 25, "postgame": 4,
     "rust-anything": 31, "sandbox-mcp": 1, "scrapling": 16, "seznam": 10,
 }
+DEFAULT_TTL = 30 * 60
+LOCK_ATTEMPTS = 50
+LOCK_DELAY = 0.1
+READY_INTERVAL = 0.25
+READY_BUDGET = 10.0
+EXPIRED_GRACE = 300
+LOG_ROTATE = 1024 * 1024
+BACKUP_MAX_AGE = 30 * 86400
+RELOAD_TIMEOUT = 180
+
+
+# ---------------------------------------------------------------- basics
 
 
 def bin_path(name: str) -> str:
-    """Resolve a binary even when called from systemd-run (minimal PATH)."""
+    """Resolve a binary even when called from systemd (minimal PATH)."""
     found = shutil.which(name)
     if found:
         return found
-    for candidate in (HOME / ".opencode/bin" / name, Path("/usr/local/bin") / name, Path("/usr/bin") / name):
+    for candidate in (
+        HOME / ".opencode/bin" / name,
+        Path("/usr/local/bin") / name,
+        Path("/usr/bin") / name,
+    ):
         if candidate.exists():
             return str(candidate)
     return name
 
 
+def iso(ts: float | None = None) -> str:
+    when = datetime.now().astimezone() if ts is None else datetime.fromtimestamp(ts).astimezone()
+    return when.isoformat(timespec="seconds")
+
+
 def log(msg: str) -> None:
-    STATE.mkdir(parents=True, exist_ok=True)
-    with LOG.open("a") as fh:
-        fh.write(f"{datetime.now().astimezone().isoformat(timespec='seconds')} {msg}\n")
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        with LOG.open("a") as fh:
+            fh.write(f"{iso()} {msg}\n")
+    except OSError:
+        pass
 
 
 def fail(msg: str, code: int = 2) -> NoReturn:
@@ -82,17 +134,33 @@ def fail(msg: str, code: int = 2) -> NoReturn:
     raise SystemExit(code)
 
 
-def read_json(path: Path) -> dict:
+def read_json(path: Path, code: int = 4) -> dict:
     try:
         return json.loads(path.read_text())
     except FileNotFoundError:
-        fail(f"missing: {path}")
+        fail(f"missing: {path}", code)
+    except OSError as exc:
+        fail(f"cannot read {path}: {exc}", code)
     except json.JSONDecodeError as exc:
-        fail(f"invalid JSON in {path}: {exc}")
+        fail(f"invalid JSON in {path}: {exc}", code)
 
 
-def servers(cfg: dict) -> dict:
-    return ((cfg.get("mcp") or {}).get("servers") or {})
+def try_load(path: Path) -> tuple[dict | None, str | None]:
+    try:
+        data = json.loads(path.read_text())
+    except FileNotFoundError:
+        return None, "missing"
+    except OSError as exc:
+        return None, str(exc)
+    except json.JSONDecodeError as exc:
+        return None, str(exc)
+    if not isinstance(data, dict):
+        return None, "not a JSON object"
+    return data, None
+
+
+def servers(cfg: dict | None) -> dict:
+    return ((cfg or {}).get("mcp") or {}).get("servers") or {}
 
 
 def deny_action(name: str) -> str:
@@ -105,9 +173,10 @@ def is_denied(rules: list, name: str) -> bool:
 
 
 def set_denied(cfg: dict, names: set[str], hidden: bool) -> list[str]:
+    """Add/remove deny rules; every foreign rule keeps its bytes and order."""
     rules = list(cfg.get("permissions") or [])
-    changed = []
-    for name in names:
+    changed: list[str] = []
+    for name in sorted(names):
         target = deny_action(name)
         present = is_denied(rules, name)
         if hidden and not present:
@@ -123,34 +192,802 @@ def set_denied(cfg: dict, names: set[str], hidden: bool) -> list[str]:
     return changed
 
 
+def policy(name: str) -> str:
+    return "core" if name in CORE else "lazy"
+
+
+# ---------------------------------------------------------------- locking + atomic write
+
+
+@contextmanager
+def state_lock(attempts: int = LOCK_ATTEMPTS, delay: float = LOCK_DELAY):
+    """One exclusive flock for config + manifest + expiry; busy -> rc=3."""
+    try:
+        STATE.mkdir(parents=True, exist_ok=True)
+        fh = open(LOCK, "a+")
+    except OSError as exc:
+        fail(f"cannot open state lock {LOCK}: {exc}", 4)
+    try:
+        for _ in range(attempts):
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(delay)
+        else:
+            fail(f"state lock busy ({attempts} x {int(delay * 1000)}ms): {LOCK}", 3)
+        yield
+    finally:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        fh.close()
+
+
 def backup(path: Path) -> None:
+    if not path.exists():
+        return
     BACKUP.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     shutil.copy2(path, BACKUP / f"{path.name}.{stamp}")
 
 
-def save(live: dict, manifest: dict | None) -> None:
-    for path, data in ((CONFIG, live), (MANIFEST, manifest)):
-        if data is None:
-            continue
-        backup(path)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-        tmp.replace(path)
+def save_pair(live: dict, manifest: dict | None) -> None:
+    """Write tmp files first, then os.replace both — or replace neither."""
+    targets: list[tuple[Path, dict]] = [(CONFIG, live)]
+    if manifest is not None:
+        targets.append((MANIFEST, manifest))
+    tmps: list[tuple[Path, Path]] = []
+    try:
+        for path, data in targets:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+            with open(tmp, "w") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if path.exists():
+                try:
+                    os.chmod(tmp, path.stat().st_mode & 0o777)
+                except OSError:
+                    pass
+            tmps.append((tmp, path))
+        for path, _ in targets:
+            backup(path)
+        for tmp, path in tmps:
+            os.replace(tmp, path)
+    finally:
+        for tmp, _ in tmps:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
 
 
-def reload_engine(skip: bool) -> None:
-    if skip or os.environ.get("OC_MCP_NO_RELOAD") == "1":
-        return
+def save_expiry(data: dict[str, int]) -> None:
+    STATE.mkdir(parents=True, exist_ok=True)
+    tmp = EXPIRY.with_name(EXPIRY.name + ".tmp")
+    payload = json.dumps(dict(sorted(data.items())), indent=2) + "\n"
+    with open(tmp, "w") as fh:
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, EXPIRY)
+
+
+def try_expiry() -> tuple[dict[str, int], str | None]:
+    if not EXPIRY.exists():
+        return {}, None
+    try:
+        data = json.loads(EXPIRY.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        return {}, str(exc)
+    if not isinstance(data, dict):
+        return {}, "not a JSON object"
+    out: dict[str, int] = {}
+    for key, value in data.items():
+        try:
+            out[str(key)] = int(float(value))
+        except (TypeError, ValueError):
+            return {}, f"bad value for {key!r}"
+    return out, None
+
+
+def read_expiry() -> dict[str, int]:
+    data, err = try_expiry()
+    if err:
+        log(f"expiry reset ({err})")
+        return {}
+    return data
+
+
+# ---------------------------------------------------------------- engine state
+
+
+def live_state(timeout: float = 15.0) -> dict[str, str]:
     try:
         res = subprocess.run(
-            [bin_path("opencode"), "reload"], capture_output=True, text=True, timeout=180
+            [bin_path("opencode"), "mcp", "list"],
+            capture_output=True, text=True, timeout=timeout,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    out: dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        clean = line
+        for sym in ("✓", "✗", "○", "●", "•"):
+            clean = clean.replace(sym, "")
+        parts = clean.strip().split()
+        if parts:
+            out[parts[0]] = " ".join(parts[1:])
+    return out
+
+
+def ready(conn: str | None) -> bool:
+    text = (conn or "").lower()
+    return bool(text) and "failed" not in text and "pending" not in text and "starting" not in text
+
+
+def wait_ready(names: list[str], budget: float = READY_BUDGET,
+               interval: float = READY_INTERVAL) -> tuple[float, dict[str, str]]:
+    """Poll `opencode mcp list` every <=0.25 s; never sleep longer than that."""
+    start = time.monotonic()
+    state: dict[str, str] = {}
+    while True:
+        time.sleep(interval)
+        state = live_state(timeout=5.0)
+        if all(ready(state.get(n)) for n in names):
+            return time.monotonic() - start, state
+        elapsed = time.monotonic() - start
+        if elapsed >= budget:
+            return elapsed, state
+
+
+def reload_engine(skip: bool) -> bool:
+    if skip or os.environ.get("OC_MCP_NO_RELOAD") == "1":
+        return False
+    try:
+        res = subprocess.run(
+            [bin_path("opencode"), "reload"],
+            capture_output=True, text=True, timeout=RELOAD_TIMEOUT,
         )
         out = (res.stdout + res.stderr).strip().splitlines()
         log(f"reload rc={res.returncode} {(out[-1] if out else '')[:160]}")
+        if res.returncode != 0:
+            print(f"oc-mcp: reload rc={res.returncode}; run `opencode reload`", file=sys.stderr)
+        return True
     except (OSError, subprocess.TimeoutExpired) as exc:
         log(f"reload failed: {exc}")
         print(f"oc-mcp: reload failed ({exc}); run `opencode reload`", file=sys.stderr)
+        return False
+
+
+# ---------------------------------------------------------------- transaction
+
+
+class Tx:
+    """Read-modify-write of config + manifest + expiry inside one flock."""
+
+    def __init__(self) -> None:
+        self.live = read_json(CONFIG, code=4)
+        self.manifest = read_json(MANIFEST, code=4) if MANIFEST.exists() else None
+        self.expiry = read_expiry()
+        self.notes: list[str] = []
+        self.rules_changed = False
+        self.expiry_changed = False
+
+    @property
+    def table(self) -> dict:
+        return servers(self.live)
+
+    @property
+    def rules(self) -> list:
+        return self.live.get("permissions") or []
+
+    def manifest_cfg(self) -> dict | None:
+        if self.manifest is None:
+            return None
+        cfg = self.manifest.get("config")
+        return cfg if isinstance(cfg, dict) else None
+
+    def hide(self, names: list[str]) -> None:
+        changed = set_denied(self.live, set(names), True)
+        if changed:
+            self.rules_changed = True
+            self.notes += changed
+
+    def show(self, names: list[str]) -> None:
+        changed = set_denied(self.live, set(names), False)
+        # `disabled` is never written by this tool; on `show` it is only cleaned up.
+        for name in names:
+            spec = self.table.get(name)
+            if isinstance(spec, dict) and spec.pop("disabled", None) is not None:
+                changed.append(f"reconnect {name}")
+        if changed:
+            self.rules_changed = True
+            self.notes += changed
+
+    def set_expiry(self, updates: dict[str, int | None]) -> None:
+        for name, ts in updates.items():
+            if ts is None:
+                if self.expiry.pop(name, None) is not None:
+                    self.expiry_changed = True
+                    self.notes.append(f"ttl {name} off")
+            elif self.expiry.get(name) != ts:
+                self.expiry[name] = ts
+                self.expiry_changed = True
+                self.notes.append(f"ttl {name} {max(0, ts - int(time.time()))}s")
+
+    def commit(self) -> bool:
+        """Persist what changed; True = permission rules changed (reload needed)."""
+        if not (self.rules_changed or self.expiry_changed):
+            return False
+        if self.rules_changed:
+            mcfg = self.manifest_cfg()
+            if mcfg is not None:
+                # the manifest is a mirror of the live rule list, never a partial copy
+                mcfg["permissions"] = json.loads(json.dumps(self.live.get("permissions") or []))
+            save_pair(self.live, self.manifest)
+        if self.expiry_changed:
+            save_expiry(self.expiry)
+        if self.notes:
+            log("; ".join(sorted(set(self.notes))))
+        return self.rules_changed
+
+
+def apply_cfg(names: list[str], hidden: bool, disconnect: bool = False,
+              skip: bool = False, quiet: bool = False,
+              expiry: dict[str, int | None] | None = None) -> list[str]:
+    """Apply hide/show for `names` under one lock. `disconnect` is ignored (kept for
+    call compatibility: the tool never writes mcp.servers.*.disabled)."""
+    with state_lock():
+        tx = Tx()
+        table = tx.table
+        unknown = [n for n in names if n not in table]
+        if unknown:
+            fail(f"unknown server(s): {', '.join(unknown)} (have: {', '.join(table)})")
+        if hidden:
+            core_hit = [n for n in names if policy(n) == "core"]
+            if core_hit:
+                fail(f"core server cannot be hidden: {', '.join(core_hit)}")
+        if hidden:
+            tx.hide(names)
+        else:
+            tx.show(names)
+        if expiry is not None:
+            tx.set_expiry(expiry)
+        changed = sorted(set(tx.notes))
+        reload_needed = tx.commit()
+    if not quiet:
+        print("\n".join(changed) if changed else "no change")
+    if reload_needed:
+        reload_engine(skip)
+    return changed
+
+
+# ---------------------------------------------------------------- intents / suggest
+
+BUILTIN_INTENTS: dict[str, dict] = {
+    "enigma-memory": {
+        "tools": ["remember", "search_notes", "memory_context", "read_note",
+                  "recent_notes", "graph_neighbors"],
+        "keywords": ["memory", "pamet", "pamatuj", "vault", "poznamk", "note", "vzpomen",
+                     "dohledej", "wikilink", "graf", "kontext"],
+    },
+    "context7": {
+        "tools": ["resolve-library-id", "get-library-docs"],
+        "keywords": ["dokumentac", "documentation", "docs", "knihovn", "library", "api",
+                     "verze", "changelog", "framework"],
+    },
+    "scrapling": {
+        "tools": ["make_request", "browser_fetch_once", "browser_actions",
+                  "browser_extract", "list_sessions"],
+        "keywords": ["scrape", "scrapuj", "clanek", "article", "stahn", "download", "html",
+                     "research", "vyzkum", "zdroj", "webu", "web"],
+    },
+    "github": {
+        "tools": ["create_pull_request", "list_issues", "create_issue",
+                  "get_file_contents", "search_code", "merge_pull_request"],
+        "keywords": ["github", "repo", "issue", "pull", "request", "commit", "branch",
+                     "review", "release", "workflow", "action", "ci", "vetev", "sloucit",
+                     "merge", "zaloz", "pr"],
+    },
+    "packet-tracer": {
+        "tools": ["add_device", "create_vlan", "configure_router", "show_topology"],
+        "keywords": ["cisco", "router", "switch", "vlan", "network", "topolog", "ios",
+                     "subnet", "dhcp", "smerovac", "prepinac", "sit", "packet", "tracer"],
+    },
+    "playwright": {
+        "tools": ["browser_navigate", "browser_click", "browser_screenshot", "browser_type"],
+        "keywords": ["prohliz", "stran", "browser", "page", "screenshot", "vyfot", "klikni",
+                     "formular", "login", "prihlas", "url", "site", "react", "js",
+                     "navigate", "otevr"],
+    },
+    "mcp-shodan": {
+        "tools": ["shodan_host_lookup", "shodan_search"],
+        "keywords": ["shodan", "ip", "port", "vulnerab", "zraniteln", "scan", "skenuj",
+                     "host", "intel", "cve", "expose", "otevrene"],
+    },
+    "seznam": {
+        "tools": ["list_messages", "send_email", "search_mail"],
+        "keywords": ["email", "mail", "inbox", "smtp", "imap", "seznam", "message", "send",
+                     "posli", "schrank", "zprav", "napis"],
+    },
+    "rust-anything": {
+        "tools": ["rust_eval", "cargo_check"],
+        "keywords": ["rust", "port", "rewrite", "cargo", "crate", "borrow", "lifetime",
+                     "prepis", "portuj", "preved", "skript", "program"],
+    },
+    "after-effects": {
+        "tools": ["create_composition", "add_effect"],
+        "keywords": ["after", "effects", "kompozic", "effect", "efekt", "animac",
+                     "animation", "video", "keyframe", "ae"],
+    },
+    "postgame": {
+        "tools": ["analyze_game", "stockfish_eval"],
+        "keywords": ["chess", "sach", "parti", "stockfish", "analyz", "blunder", "opening",
+                     "elo", "acpl", "tah", "figur"],
+    },
+    "sandbox-mcp": {
+        "tools": ["run_code"],
+        "keywords": ["sandbox", "isolate", "izolovan", "untrusted", "container", "bezpecne",
+                     "spustit", "kod"],
+    },
+}
+
+
+def fold(text: str) -> str:
+    """NFKD, drop combining marks, lowercase — stránka -> stranka."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).lower()
+
+
+def tokens(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", fold(text))
+
+
+def tok_match(tok: str, key: str) -> bool:
+    if not tok or not key:
+        return False
+    if tok == key:
+        return True
+    return len(tok) >= 4 and len(key) >= 4 and (tok.startswith(key) or key.startswith(tok))
+
+
+def load_intents() -> dict[str, dict]:
+    try:
+        data = json.loads(INTENTS.read_text())
+        table = data.get("servers")
+        if isinstance(table, dict) and table:
+            return table
+    except (OSError, json.JSONDecodeError, AttributeError):
+        pass
+    return BUILTIN_INTENTS
+
+
+def suggest(text: str, top: int = 3) -> list[tuple[str, int]]:
+    """text -> [(server, score)]: keyword +1, tool-name +2, whole token = name +3."""
+    toks = set(tokens(text))
+    if not toks:
+        return []
+    scored: list[tuple[str, int]] = []
+    for name, spec in load_intents().items():
+        folded_name = fold(name)
+        keywords = {fold(k) for k in (spec.get("keywords") or []) if k}
+        tool_parts: set[str] = set()
+        for tool in spec.get("tools") or []:
+            tool_parts.update(tokens(str(tool)))
+        score = 0
+        for tok in toks:
+            if tok == folded_name:
+                score += 3
+            if any(tok_match(tok, key) for key in keywords):
+                score += 1
+            if any(tok_match(tok, part) for part in tool_parts):
+                score += 2
+        if score:
+            scored.append((name, score))
+    scored.sort(key=lambda item: (-item[1], item[0]))
+    return scored[: max(1, top)]
+
+
+# ---------------------------------------------------------------- commands
+
+
+def cmd_list(as_json: bool, short: bool) -> int:
+    live, err = try_load(CONFIG)
+    if err:
+        fail(f"invalid JSON in {CONFIG}: {err}", 4)
+    rules = (live or {}).get("permissions") or []
+    live_map = live_state()
+    rows = []
+    for name, spec in servers(live).items():
+        conn = "stopped" if spec.get("disabled") is True else live_map.get(name, "?")
+        rows.append({
+            "name": name,
+            "policy": policy(name),
+            "state": "hidden" if is_denied(rules, name) else "active",
+            "connection": conn,
+            "tools": TOOLS.get(name, "?"),
+        })
+    if as_json:
+        print(json.dumps({"core": list(CORE), "servers": rows}, indent=2))
+        return 0
+    active = [r["name"] for r in rows if r["state"] == "active"]
+    off = [r["name"] for r in rows if r["state"] == "hidden"]
+    if short:
+        print(f"active: {' '.join(active) or '-'}")
+        print(f"off: {' '.join(off) or '-'}")
+        print("activate: oc-mcp on <name> [--ttl 30m]")
+        return 0
+    print(f"core active: {', '.join(CORE)}   (others connected but hidden)")
+    print(f"{'server':16s} {'policy':7s} {'state':7s} {'tools':>5s}  connection")
+    for row in rows:
+        print(f"{row['name']:16s} {row['policy']:7s} {row['state']:7s} "
+              f"{str(row['tools']):>5s}  {row['connection']}")
+    if off:
+        print(f"\nhidden: {', '.join(off)}")
+        print("activate: oc-mcp on <name>   (process already running, no restart)")
+    return 0
+
+
+def expiry_rows(expiry: dict[str, int]) -> list[dict]:
+    now = int(time.time())
+    rows = []
+    for name in sorted(expiry):
+        ts = expiry[name]
+        rows.append({
+            "server": name,
+            "expires": iso(ts),
+            "expires_epoch": ts,
+            "remaining": ts - now,
+            "overdue": max(0, now - ts),
+            "state": "active" if ts > now else "expired",
+        })
+    return rows
+
+
+def cmd_status(as_json: bool) -> int:
+    live, err = try_load(CONFIG)
+    expiry, xerr = try_expiry()
+    problems = [p for p in (f"live config: {err}" if err else None,
+                            f"expiry: {xerr}" if xerr else None) if p]
+    rules = (live or {}).get("permissions") or []
+    table = servers(live)
+    live_map = live_state()
+    active = [n for n in table if not is_denied(rules, n)]
+    try:
+        state_age = int(time.time() - max(LOG.stat().st_mtime, EXPIRY.stat().st_mtime))
+    except OSError:
+        state_age = None
+    payload = {
+        "version": VERSION,
+        "now": iso(),
+        "servers": len(table),
+        "active": len(active),
+        "hidden": len(table) - len(active),
+        "core": list(CORE),
+        "state_age": state_age,
+        "connections": {n: live_map.get(n, "?") for n in table},
+        "expiry": expiry_rows(expiry),
+        "problems": problems,
+    }
+    if as_json:
+        print(json.dumps(payload, indent=2))
+        return 0 if not problems else 4
+    print(f"oc-mcp {VERSION} · {payload['servers']} servers · "
+          f"{payload['active']} active · {payload['hidden']} hidden")
+    for name in table:
+        mark = "on " if name in active else "off"
+        print(f"  {mark} {name:16s} {payload['connections'].get(name, '?')}")
+    if payload["expiry"]:
+        print("expiry:")
+        for row in payload["expiry"]:
+            when = (f"in {row['remaining']}s" if row["remaining"] > 0
+                    else f"overdue {row['overdue']}s")
+            print(f"  {row['server']:16s} {row['expires']} ({when})")
+    else:
+        print("expiry: none")
+    for item in problems:
+        print(f"problem: {item}")
+    return 0 if not problems else 4
+
+
+def cmd_policy() -> int:
+    print("core (active): " + ", ".join(CORE))
+    print("lazy (connected, hidden): everything else — `oc-mcp on <name>`")
+    return 0
+
+
+def cmd_on(names: list[str], ttl: int | None, keep: bool, skip: bool, quiet: bool) -> int:
+    updates = {name: (None if keep else int(time.time()) + int(ttl or DEFAULT_TTL))
+               for name in names}
+    changed = apply_cfg(names, False, False, skip, quiet, expiry=updates)
+    if not quiet:
+        if keep:
+            print("  ttl: none (--keep)")
+        else:
+            print(f"  ttl: {human_ttl(int(ttl or DEFAULT_TTL))}")
+    poll = not skip and os.environ.get("OC_MCP_NO_RELOAD") != "1"
+    if not changed:
+        if not quiet:
+            print("  already active (no reload)")
+        return 0
+    if not poll:
+        if not quiet:
+            print("  reload skipped (OC_MCP_NO_RELOAD=1)")
+        return 0
+    elapsed, state = wait_ready(names)
+    missing = [n for n in names if not ready(state.get(n))]
+    if not quiet:
+        suffix = "" if not missing else f" ({len(names) - len(missing)}/{len(names)} ready)"
+        print(f"  ready in {elapsed:.1f}s{suffix}")
+    if missing:
+        print(f"oc-mcp: warn: not connected after {elapsed:.1f}s: {', '.join(missing)}"
+              " — `oc-mcp doctor`", file=sys.stderr)
+    return 0
+
+
+def cmd_off(names: list[str], all_lazy: bool, skip: bool, quiet: bool) -> int:
+    live, err = try_load(CONFIG)
+    if err:
+        fail(f"invalid JSON in {CONFIG}: {err}", 4)
+    table = servers(live)
+    if all_lazy:
+        names = [n for n in table if policy(n) != "core"]
+    if not names:
+        fail("usage: oc-mcp off <name> | --all")
+    apply_cfg(names, True, False, skip, quiet, expiry={n: None for n in names})
+    return 0
+
+
+def cmd_auto(skip: bool, quiet: bool) -> int:
+    live, err = try_load(CONFIG)
+    if err:
+        fail(f"invalid JSON in {CONFIG}: {err}", 4)
+    names = [n for n in servers(live) if policy(n) != "core"]
+    if names:
+        apply_cfg(names, True, False, skip, quiet, expiry={n: None for n in names})
+    elif not quiet:
+        print("no change")
+    return 0
+
+
+def cmd_suggest(args_text: list[str], top: int, as_json: bool) -> int:
+    query = " ".join(args_text).strip()
+    if not query:
+        fail('usage: oc-mcp suggest "<task>" [--top N] [--json]')
+    picks = suggest(query, top=top)
+    if as_json:
+        rows = [{"server": name, "score": score} for name, score in picks]
+        print(json.dumps({"query": query, "top": top, "suggestions": rows}, indent=2))
+        return 0
+    if not picks:
+        print("no suggestion — use `oc-mcp list --short`")
+        return 0
+    for name, score in picks:
+        print(f"  {name} (match {score})")
+    return 0
+
+
+def reaper_problem() -> str | None:
+    """Reaper is only checkable after deployment: no unit file -> nothing to verify
+    (an undeployed install has nothing that could expire silently)."""
+    unit = Path(os.environ.get("OC_MCP_REAPER_UNIT")
+                or HOME / ".config/systemd/user/oc-mcp-reaper.timer")
+    if not unit.exists():
+        return None
+    for verb in ("is-enabled", "is-active"):
+        try:
+            res = subprocess.run(
+                ["systemctl", "--user", verb, "--quiet", "oc-mcp-reaper.timer"],
+                capture_output=True, text=True, timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if res.returncode != 0:
+            return ("reaper timer missing or disabled "
+                    "(systemctl --user enable --now oc-mcp-reaper.timer)")
+    return None
+
+
+def reaper_deployed() -> bool:
+    return Path(os.environ.get("OC_MCP_REAPER_UNIT")
+                or HOME / ".config/systemd/user/oc-mcp-reaper.timer").exists()
+
+
+def doctor() -> tuple[int, dict]:
+    problems: list[str] = []
+    live, err = try_load(CONFIG)
+    if err == "missing":
+        problems.append(f"missing config: {CONFIG}")
+    elif err:
+        problems.append(f"corrupt JSON: {CONFIG}: {err}")
+    manifest = None
+    if MANIFEST.exists():
+        manifest, merr = try_load(MANIFEST)
+        if merr:
+            problems.append(f"corrupt JSON: {MANIFEST}: {merr}")
+    expiry, xerr = try_expiry()
+    if xerr:
+        problems.append(f"corrupt JSON: {EXPIRY}: {xerr}")
+
+    table = servers(live)
+    rules = (live or {}).get("permissions") or []
+    live_map = live_state()
+    for name in table:
+        conn = live_map.get(name, "")
+        if "failed" in conn.lower():
+            problems.append(f"{name}: connection failed ({conn})")
+
+    if manifest is not None:
+        mcfg = manifest.get("config")
+        mrules = (mcfg.get("permissions") if isinstance(mcfg, dict) else None) or []
+
+        def denies(items: list) -> set[str]:
+            return {
+                str(r.get("action"))
+                for r in items
+                if r.get("effect") == "deny" and str(r.get("action", "")).endswith("_*")
+            }
+
+        drift = denies(rules) ^ denies(mrules)
+        if drift:
+            problems.append(f"permission drift live vs manifest: {sorted(drift)}")
+
+    now = int(time.time())
+    pending = []
+    for name, ts in sorted(expiry.items()):
+        if ts > now:
+            pending.append({"server": name, "expires": iso(ts), "remaining": ts - now})
+        elif now - ts > EXPIRED_GRACE and not is_denied(rules, name):
+            problems.append(
+                f"{name}: expired {(now - ts) // 60}m ago but still active — `oc-mcp reap`"
+            )
+
+    reaper = reaper_problem()
+    if reaper:
+        problems.append(reaper)
+
+    active = [n for n in table if not is_denied(rules, n)]
+    payload = {
+        "ok": not problems,
+        "version": VERSION,
+        "servers": len(table),
+        "active": len(active),
+        "hidden": len(table) - len(active),
+        "pending": pending,
+        "problems": problems,
+    }
+    return (0 if not problems else 1), payload
+
+
+def cmd_doctor(as_json: bool) -> int:
+    code, payload = doctor()
+    if as_json:
+        print(json.dumps(payload, indent=2))
+        return code
+    print(f"servers: {payload['servers']} · active: {payload['active']} · "
+          f"hidden: {payload['hidden']}")
+    if not reaper_deployed():
+        print("reaper: not deployed — scripts/deploy.sh installs the 1/min timer")
+    for row in payload["pending"]:
+        print(f"pending expiry: {row['server']} in {row['remaining']}s ({row['expires']})")
+    if payload["problems"]:
+        print("problems:")
+        for item in payload["problems"]:
+            print(f"  - {item}")
+        return code
+    print("doctor: OK")
+    return code
+
+
+def cmd_stats(days: int = 7, as_json: bool = False) -> int:
+    if not LOG.exists():
+        if as_json:
+            print(json.dumps({"days": days, "servers": [], "total": 0}))
+        else:
+            print("oc-mcp: no log yet")
+        return 0
+    cutoff = time.time() - max(1, days) * 86400
+    counts: dict[str, dict[str, int]] = {}
+    try:
+        lines = LOG.read_text().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        stamp, _, body = line.partition(" ")
+        try:
+            if datetime.fromisoformat(stamp).timestamp() < cutoff:
+                continue
+        except ValueError:
+            continue
+        for verb, name in re.findall(r"\b(show|hide) ([a-z0-9][a-z0-9-]*)", body):
+            hit = counts.setdefault(name, {"show": 0, "hide": 0})
+            hit[verb] += 1
+    rows = sorted(
+        ((v["show"], v["hide"], k) for k, v in counts.items() if v["show"] or v["hide"]),
+        key=lambda row: (-row[0], -row[1], row[2]),
+    )
+    total = sum(row[0] for row in rows)
+    if as_json:
+        print(json.dumps({
+            "days": days,
+            "servers": [{"server": n, "on": s, "off": h} for s, h, n in rows],
+            "total": total,
+        }, indent=2))
+        return 0
+    if not rows:
+        print(f"oc-mcp: no activations in the last {days} d")
+        return 0
+    print(f"{'server':16s} {'on':>4} {'off':>4}")
+    for show, hide, name in rows:
+        print(f"{name:16s} {show:>4} {hide:>4}")
+    print(f"\ncelkem {total} aktivací / {days} d")
+    return 0
+
+
+def cmd_reap(skip: bool, quiet: bool) -> int:
+    with state_lock():
+        tx = Tx()
+        if not tx.expiry:
+            if not quiet:
+                print("nothing to reap")
+            return 0
+        now = int(time.time())
+        expired = [n for n, ts in tx.expiry.items() if ts <= now and n in tx.table]
+        gone = [n for n in tx.expiry if n not in tx.table]
+        for name in expired:
+            if not is_denied(tx.rules, name):
+                tx.hide([name])
+        if expired or gone:
+            tx.set_expiry({n: None for n in expired + gone})
+        changed = sorted(set(tx.notes))
+        reload_needed = tx.commit()
+    if not quiet:
+        print("\n".join(changed) if changed else "nothing to reap")
+    if reload_needed:
+        reload_engine(skip)
+    return 0
+
+
+def cmd_prune(quiet: bool) -> int:
+    actions: list[str] = []
+    try:
+        if LOG.exists() and LOG.stat().st_size > LOG_ROTATE:
+            target = LOG.with_name("log.1")
+            os.replace(LOG, target)
+            actions.append(f"rotated log -> {target.name} "
+                           f"({target.stat().st_size // 1024} KiB)")
+    except OSError as exc:
+        print(f"oc-mcp: prune log failed: {exc}", file=sys.stderr)
+    cutoff = time.time() - BACKUP_MAX_AGE
+    removed = 0
+    if BACKUP.exists():
+        for item in BACKUP.iterdir():
+            try:
+                if item.is_file() and item.stat().st_mtime < cutoff:
+                    item.unlink()
+                    removed += 1
+            except OSError:
+                pass
+    if removed:
+        actions.append(f"dropped {removed} backup(s) older than 30 d")
+    if not quiet:
+        print("\n".join(actions) if actions else "nothing to prune")
+    if actions:
+        log("; ".join(actions))
+    return 0
+
+
+def human_ttl(seconds: int) -> str:
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds >= size and seconds % size == 0:
+            return f"{seconds // size}{unit}"
+    return f"{seconds}s"
 
 
 def parse_ttl(value: str) -> int:
@@ -169,309 +1006,143 @@ def parse_ttl(value: str) -> int:
     return seconds
 
 
-def schedule_off(name: str, seconds: int) -> None:
-    unit = f"oc-mcp-off-{name}-{int(time.time())}"
-    cmd = [sys.executable, str(Path(__file__).resolve()), "off", name, "--quiet"]
-    try:
-        res = subprocess.run(
-            ["systemd-run", "--user", "--collect", f"--on-active={seconds}s", f"--unit={unit}", *cmd],
-            capture_output=True, text=True, timeout=15,
-        )
-        if res.returncode == 0:
-            log(f"ttl {seconds}s -> {unit}")
-            print(f"  auto-hide in {seconds}s")
-            return
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    import shlex
-    subprocess.Popen(
-        ["bash", "-c", f"sleep {seconds}; " + " ".join(shlex.quote(c) for c in cmd)],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
-    )
-    log(f"ttl {seconds}s -> detached sleep")
-    print(f"  auto-hide in {seconds}s (detached)")
+# ---------------------------------------------------------------- cli
 
 
-def policy(name: str) -> str:
-    return "core" if name in CORE else "lazy"
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str):  # type: ignore[override]
+        self.print_usage(sys.stderr)
+        print(f"oc-mcp: {message}", file=sys.stderr)
+        raise SystemExit(2)
 
 
-def live_state() -> dict[str, str]:
-    out: dict[str, str] = {}
-    try:
-        res = subprocess.run(
-            [bin_path("opencode"), "mcp", "list"], capture_output=True, text=True, timeout=60
-        )
-        for line in res.stdout.splitlines():
-            clean = line.replace("✓", "").replace("✗", "").replace("○", "").strip()
-            parts = clean.split()
-            if parts:
-                out[parts[0]] = " ".join(parts[1:])
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    return out
+def _add_globals(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--config", metavar="PATH", default=argparse.SUPPRESS,
+                        help="live opencode.json")
+    parser.add_argument("--manifest", metavar="PATH", default=argparse.SUPPRESS,
+                        help="doctrine/manifest.json")
+    parser.add_argument("--state-dir", dest="state_dir", metavar="PATH",
+                        default=argparse.SUPPRESS, help="state directory")
+    parser.add_argument("--no-reload", dest="no_reload", action="store_true",
+                        default=argparse.SUPPRESS, help="never call `opencode reload`")
+    parser.add_argument("-q", "--quiet", action="store_true", default=argparse.SUPPRESS,
+                        help="no informatory output")
 
 
-def cmd_list(as_json: bool) -> None:
-    cfg = read_json(CONFIG)
-    rules = cfg.get("permissions") or []
-    live = live_state()
-    rows = []
-    for name, spec in servers(cfg).items():
-        rows.append({
-            "name": name,
-            "policy": policy(name),
-            "state": "hidden" if is_denied(rules, name) else "active",
-            "connection": "stopped" if spec.get("disabled") is True else live.get(name, "?"),
-            "tools": TOOLS.get(name, "?"),
-        })
-    if as_json:
-        print(json.dumps({"core": list(CORE), "servers": rows}, indent=2))
-        return
-    if "--short" in sys.argv:
-        active = [r["name"] for r in rows if r["state"] == "active"]
-        off = [r["name"] for r in rows if r["state"] == "hidden"]
-        print(f"active: {' '.join(active) or '-'}")
-        print(f"off: {' '.join(off) or '-'}")
-        print("activate: oc-mcp on <name> [--ttl 30m]")
-        return
-    print(f"core active: {', '.join(CORE)}   (others connected but hidden)")
-    print(f"{'server':16s} {'policy':7s} {'state':7s} {'tools':>5s}  connection")
-    for r in rows:
-        print(f"{r['name']:16s} {r['policy']:7s} {r['state']:7s} {str(r['tools']):>5s}  {r['connection']}")
-    hidden = [r["name"] for r in rows if r["state"] == "hidden"]
-    if hidden:
-        print(f"\nhidden: {', '.join(hidden)}")
-        print("activate: oc-mcp on <name>   (process already running, no restart)")
+def build_parser() -> tuple[Parser, dict[str, argparse.ArgumentParser]]:
+    parser = Parser(prog="oc-mcp", description="MCP servers connected but inactive.")
+    _add_globals(parser)
+    subs = parser.add_subparsers(dest="command", metavar="<command>")
+
+    def sub(name: str, help_text: str) -> argparse.ArgumentParser:
+        sp = subs.add_parser(name, help=help_text, description=help_text)
+        _add_globals(sp)
+        return sp
+
+    sub("help", "usage for a command").add_argument("topic", nargs="?")
+    sp = sub("list", "servers, policy, state, connection")
+    sp.add_argument("--short", action="store_true")
+    sp.add_argument("--json", action="store_true")
+    sub("policy", "core vs lazy")
+    sp = sub("status", "live state + expiry entries + version")
+    sp.add_argument("--json", action="store_true")
+    sp = sub("on", "activate servers (remove the deny rule)")
+    sp.add_argument("names", nargs="+", metavar="name")
+    sp.add_argument("--ttl", metavar="30m", dest="ttl")
+    sp.add_argument("--keep", action="store_true", help="no expiry")
+    sp = sub("off", "hide servers (connection stays)")
+    sp.add_argument("names", nargs="*", metavar="name")
+    sp.add_argument("--all", action="store_true", dest="all_lazy")
+    sub("auto", "hide everything that is not core")
+    sp = sub("suggest", "ranked servers for a task")
+    sp.add_argument("text", nargs="*", metavar="text")
+    sp.add_argument("--top", type=int, default=3, metavar="N")
+    sp.add_argument("--json", action="store_true")
+    sp = sub("doctor", "consistency check")
+    sp.add_argument("--json", action="store_true")
+    sp = sub("stats", "activation counts from the log")
+    sp.add_argument("--days", type=int, default=7, metavar="N")
+    sp.add_argument("days_positional", nargs="?", type=int, metavar="N",
+                    help=argparse.SUPPRESS)
+    sp.add_argument("--json", action="store_true")
+    sub("reap", "hide servers whose expiry passed")
+    sub("prune", "rotate log, drop old backups")
+    sp = sub("connect", "removed — use `on`")
+    sp.add_argument("names", nargs="*", metavar="name")
+    sp.add_argument("--all", action="store_true", dest="all_names")
+    sp = sub("disconnect", "removed — use `off`")
+    sp.add_argument("names", nargs="*", metavar="name")
+    sp.add_argument("--all", action="store_true", dest="all_names")
+    return parser, {name: action for name, action in subs.choices.items()}
 
 
-def cmd_doctor() -> int:
-    """Konzistence: spojení, zbytkové TTL timery, drift live vs manifest."""
-    live = read_json(CONFIG)
-    table = servers(live)
-    rules = live.get("permissions") or []
-    problems: list[str] = []
-    state = live_state()
-    for name in table:
-        conn = state.get(name, "?")
-        if "failed" in conn:
-            problems.append(f"{name}: connection failed ({conn})")
-    try:
-        out = subprocess.run(
-            ["systemctl", "--user", "list-timers", "--all"],
-            capture_output=True, text=True, timeout=15,
-        ).stdout
-        timers = [line for line in out.splitlines() if "oc-mcp-off-" in line]
-        if timers:
-            problems.append(
-                f"{len(timers)} leftover TTL timer(s) — systemctl --user stop 'oc-mcp-off-*.timer'"
-            )
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    if MANIFEST.exists():
-        manifest = read_json(MANIFEST)
-        mrules = (manifest.get("config") or {}).get("permissions") or []
-
-        def denies(items: list) -> set[str]:
-            return {
-                str(r.get("action"))
-                for r in items
-                if r.get("effect") == "deny" and str(r.get("action", "")).endswith("_*")
-            }
-
-        drift = denies(rules) ^ denies(mrules)
-        if drift:
-            problems.append(f"permission drift live vs manifest: {sorted(drift)}")
-    active = [n for n in table if not is_denied(rules, n)]
-    print(f"servers: {len(table)} · active: {len(active)} · hidden: {len(table) - len(active)}")
-    if problems:
-        print("problems:")
-        for item in problems:
-            print(f"  - {item}")
-        return 1
-    print("doctor: OK")
-    return 0
+def apply_globals(args: argparse.Namespace) -> None:
+    global CONFIG, MANIFEST, STATE, BACKUP, LOG, EXPIRY, LOCK
+    if getattr(args, "config", None):
+        CONFIG = Path(args.config).expanduser()
+    if getattr(args, "manifest", None):
+        MANIFEST = Path(args.manifest).expanduser()
+    if getattr(args, "state_dir", None):
+        STATE = Path(args.state_dir).expanduser()
+    if getattr(args, "no_reload", False):
+        os.environ["OC_MCP_NO_RELOAD"] = "1"
+    BACKUP = STATE / "backup"
+    LOG = STATE / "log"
+    EXPIRY = STATE / "expiry.json"
+    LOCK = STATE / "lock"
 
 
-def apply_cfg(names: list[str], hidden: bool, disconnect: bool, skip: bool, quiet: bool) -> None:
-    live = read_json(CONFIG)
-    table = servers(live)
-    unknown = [n for n in names if n not in table]
-    if unknown:
-        fail(f"unknown server(s): {', '.join(unknown)} (have: {', '.join(table)})")
-    if hidden:
-        core_hit = [n for n in names if policy(n) == "core"]
-        if core_hit:
-            fail(f"core server cannot be hidden: {', '.join(core_hit)}")
+def main(argv: list[str] | None = None) -> int:
+    parser, subparsers = build_parser()
+    args = parser.parse_args(argv)
+    apply_globals(args)
+    quiet = bool(getattr(args, "quiet", False))
+    skip = bool(getattr(args, "no_reload", False))
+    cmd = getattr(args, "command", None)
 
-    changed = set_denied(live, set(names), hidden)
-    if not disconnect:
-        for name in names:
-            if table[name].pop("disabled", None) is not None:
-                changed.append(f"reconnect {name}")
-    if disconnect:
-        for name in names:
-            table[name]["disabled"] = hidden
-        changed += [f"{'stop' if hidden else 'start'} {n}" for n in names]
-
-    manifest = None
-    if MANIFEST.exists():
-        candidate = read_json(MANIFEST)
-        mcfg = candidate.get("config")
-        if isinstance(mcfg, dict):
-            set_denied(mcfg, set(names), hidden)
-            manifest = candidate
-    if changed:
-        save(live, manifest)
-        log("; ".join(sorted(changed)))
-    if not quiet:
-        print("\n".join(sorted(changed)) if changed else "no change")
-    reload_engine(skip)
-
-
-SUGGEST: dict[str, str] = {
-    "github": "github repo issue issues pull request pr commit commits branch code review release workflow action ci",
-    "playwright": "browser web page click form screenshot navigate login site url js react",
-    "scrapling": "scrape scrape fetch download html research web docs article",
-    "packet-tracer": "cisco packet tracer router switch vlan network topology ios subnet dhcp",
-    "mcp-shodan": "shodan ip port vulnerability scan host intel cve expose",
-    "seznam": "email mail inbox smtp imap seznam message send schranka",
-    "rust-anything": "rust port rewrite cargo crate borrow lifetime",
-    "after-effects": "after effects composition effect animation video keyframe ae",
-    "postgame": "chess stockfish game analysis acpl blunder opening",
-    "sandbox-mcp": "sandbox isolate run untrusted code execute container",
-}
-
-
-def suggest(text: str, top: int = 3) -> list[tuple[str, int]]:
-    """Úkol → nejvhodnější servery (lokální keyword scoring, žádný model, žádná režie)."""
-    words = set(re.findall(r"[a-z0-9]+", text.lower()))
-    scored = []
-    for name, keys in SUGGEST.items():
-        hits = len(words & set(keys.split()))
-        if hits:
-            scored.append((hits, name))
-    scored.sort(reverse=True)
-    return [(name, score) for score, name in scored[:top]]
-
-
-def cmd_stats(days: int = 7) -> int:
-    if not LOG.exists():
-        print("oc-mcp: no log yet")
+    if cmd is None:
+        parser.print_help()
         return 0
-    cutoff = time.time() - days * 86400
-    counts: dict[str, dict[str, int]] = {}
-    for line in LOG.read_text().splitlines():
-        stamp, _, body = line.partition(" ")
-        try:
-            if datetime.fromisoformat(stamp).timestamp() < cutoff:
-                continue
-        except ValueError:
-            continue
-        for name in TOOLS:
-            hit = counts.setdefault(name, {"show": 0, "hide": 0})
-            hit["show"] += body.count(f"show {name}")
-            hit["hide"] += body.count(f"hide {name}")
-    rows = [(v["show"], v["hide"], k) for k, v in counts.items() if v["show"] or v["hide"]]
-    rows.sort(reverse=True)
-    if not rows:
-        print(f"oc-mcp: no activations in the last {days} d")
-        return 0
-    print(f"{'server':16s} {'on':>4} {'off':>4}")
-    for show, hide, name in rows:
-        print(f"{name:16s} {show:>4} {hide:>4}")
-    print(f"\ncelkem {sum(r[0] for r in rows)} aktivací / {days} d")
-    return 0
-
-
-def main() -> int:
-    raw = sys.argv[1:]
-    quiet = "--quiet" in raw
-    as_json = "--json" in raw
-    skip = "--no-reload" in raw
-    ttl = None
-    if "--ttl" in raw:
-        i = raw.index("--ttl")
-        if i + 1 >= len(raw):
-            fail("--ttl needs a value (30m)")
-        ttl = parse_ttl(raw[i + 1])
-        del raw[i:i + 2]
-    args = [a for a in raw if not a.startswith("--")]
-
-    cmd = args[0] if args else "list"
-    rest = args[1:]
-    table = servers(read_json(CONFIG))
-
-    if cmd in ("suggest", "auto-on"):
-        query = " ".join(rest)
-        if not query:
-            fail('usage: oc-mcp suggest "<task>" | auto-on "<task>" [--ttl 45m]')
-        picks = suggest(query)
-        if not picks:
-            print("no suggestion — use `oc-mcp list --short`")
+    if cmd == "help":
+        topic = getattr(args, "topic", None)
+        if not topic:
+            parser.print_help()
             return 0
-        for name, score in picks:
-            print(f"  {name} (match {score})")
-        if cmd == "auto-on":
-            chosen = [n for n, _ in picks[:2]]
-            apply_cfg(chosen, hidden=False, disconnect=False, skip=skip, quiet=quiet)
-            for name in chosen:
-                schedule_off(name, ttl or 2700)
+        target = subparsers.get(topic)
+        if target is None:
+            fail(f"unknown command '{topic}' (try `oc-mcp help`)", 2)
+        target.print_help()
         return 0
-    if cmd == "stats":
-        days = int(args[1]) if len(args) > 1 and args[1].isdigit() else 7
-        return cmd_stats(days=max(days, 1))
-    if cmd in ("list", "status"):
-        cmd_list(as_json)
-        return 0
-    if cmd == "doctor":
-        return cmd_doctor()
+    if cmd == "list":
+        return cmd_list(args.json, args.short)
     if cmd == "policy":
-        print("core (active): " + ", ".join(CORE))
-        print("lazy (connected, hidden): everything else — `oc-mcp on <name>`")
-        return 0
+        return cmd_policy()
+    if cmd == "status":
+        return cmd_status(args.json)
     if cmd == "on":
-        if not rest:
-            fail("usage: oc-mcp on <name> [--ttl 30m]")
-        apply_cfg(rest, hidden=False, disconnect=True, skip=skip, quiet=quiet)
-        if not skip:
-            time.sleep(12)
-            failed = [n for n in rest if "failed" in live_state().get(n, "")]
-            for name in failed:
-                print(f"  {name}: connection failed — restarting process")
-                apply_cfg([name], hidden=True, disconnect=True, skip=False, quiet=True)
-                apply_cfg([name], hidden=False, disconnect=True, skip=False, quiet=True)
-        if ttl is None and "--keep" not in raw:
-            ttl = 45 * 60  # default: sám se vypne, ať nezůstanou zapomenuté aktivace
-            if not quiet:
-                print("  default auto-hide 45m (use --keep for the whole session)")
-        if ttl:
-            for name in rest:
-                schedule_off(name, ttl)
-        return 0
+        ttl = parse_ttl(args.ttl) if args.ttl else DEFAULT_TTL
+        return cmd_on(list(args.names), ttl, bool(args.keep), skip, quiet)
     if cmd == "off":
-        names = [n for n in table if policy(n) != "core"] if "--all" in raw else rest
-        if not names:
-            fail("usage: oc-mcp off <name> | --all")
-        apply_cfg(names, hidden=True, disconnect=False, skip=skip, quiet=quiet)
-        return 0
-    if cmd == "disconnect":
-        names = list(table) if "--all" in raw else rest
-        if not names:
-            fail("usage: oc-mcp disconnect <name> | --all")
-        apply_cfg(names, hidden=True, disconnect=False, skip=skip, quiet=quiet)
-        return 0
-    if cmd == "connect":
-        names = list(table) if "--all" in raw else rest
-        if not names:
-            fail("usage: oc-mcp connect <name> | --all")
-        apply_cfg(names, hidden=False, disconnect=True, skip=skip, quiet=quiet)
-        return 0
+        return cmd_off(list(args.names), bool(args.all_lazy), skip, quiet)
     if cmd == "auto":
-        names = [n for n in table if policy(n) != "core"]
-        apply_cfg(names, hidden=True, disconnect=False, skip=skip, quiet=quiet)
-        return 0
-    fail(f"unknown command '{cmd}' (list|on|off|auto|connect|disconnect|policy|status)")
+        return cmd_auto(skip, quiet)
+    if cmd == "suggest":
+        if args.top < 1:
+            fail("--top must be >= 1")
+        return cmd_suggest(list(args.text), args.top, args.json)
+    if cmd == "doctor":
+        return cmd_doctor(args.json)
+    if cmd == "stats":
+        days = args.days_positional if args.days_positional is not None else args.days
+        return cmd_stats(days=max(1, days), as_json=args.json)
+    if cmd == "reap":
+        return cmd_reap(skip, quiet)
+    if cmd == "prune":
+        return cmd_prune(quiet)
+    if cmd in ("connect", "disconnect"):
+        fail(f"{cmd} was removed in oc-mcp v2 — hint: use `on` / `off` "
+             "(every server stays connected; activation only toggles a deny rule)", 2)
+    fail(f"unknown command '{cmd}' (try `oc-mcp help`)", 2)
     return 0
 
 

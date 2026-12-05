@@ -1,0 +1,19 @@
+{
+  "name": "oc-mcp",
+  "version": "1.0.0",
+  "description": "Every configured MCP server stays **connected**; only the core three are **visible**. A permission rule `{\"action\":\"<server>_*\",\"resource\":\"*\",\"effect\":\"deny\"}` strips a server's tools *and* its instruction block from the model context, while the stdio process and its session state stay warm. Activating = removing the rule + `opencode reload` (~0.3 s); the process never restarts.",
+  "main": "index.js",
+  "directories": {
+    "doc": "docs",
+    "test": "tests"
+  },
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "type": "commonjs",
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^5.9.3"
+  }
+}
