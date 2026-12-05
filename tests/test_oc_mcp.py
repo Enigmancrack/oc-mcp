@@ -26,6 +26,9 @@ from datetime import datetime
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+# Refuse to write the operator's real config from any test subprocess.
+os.environ["OC_MCP_TEST_GUARD"] = "1"
+
 BIN = Path(os.environ.get("OC_MCP_BIN") or REPO / "oc-mcp").resolve()
 SERVERS = ["enigma-memory", "context7", "scrapling", "seznam", "sandbox-mcp", "github",
            "postgame", "after-effects", "packet-tracer", "playwright", "mcp-shodan",
@@ -131,7 +134,7 @@ class ModuleBase(unittest.TestCase):
         return json.loads((self.state / "expiry.json").read_text())
 
 
-class SuggestTests(unittest.TestCase):
+class SuggestTests(ModuleBase):
     CASES = [
         ("udělej screenshot stránky v prohlížeči", "playwright"),
         ("vytvoř pull request na githubu", "github"),
@@ -173,9 +176,20 @@ class SuggestTests(unittest.TestCase):
     def test_generic_match_without_intents(self):
         """No intent map: server and tool names alone must still match."""
         with tempfile.TemporaryDirectory() as tmp:
-            setattr(M, "INTENTS", Path(tmp) / "absent-intents.json")
-            self.assertEqual(M.suggest("otevri github a issue")[0][0], "github")
-            self.assertEqual(M.suggest("git checkout"), [])
+            cfg = Path(tmp) / "opencode.json"
+            cfg.write_text(json.dumps(
+                {"mcp": {"servers": {"github": {"type": "local", "command": ["true"]}}}}))
+            # Never rely on the ambient M.CONFIG: it may point at the operator's
+            # real ~/.config/opencode/opencode.json outside this temp dir.
+            assert str(cfg).startswith(tmp), cfg
+            saved_cfg, saved_intents = M.CONFIG, M.INTENTS
+            M.CONFIG = cfg
+            M.INTENTS = Path(tmp) / "absent-intents.json"
+            try:
+                self.assertEqual(M.suggest("otevri github a issue")[0][0], "github")
+                self.assertEqual(M.suggest("git checkout"), [])
+            finally:
+                M.CONFIG, M.INTENTS = saved_cfg, saved_intents
 
     def test_empty_query(self):
         setattr(M, "INTENTS", INTENTS)
@@ -436,7 +450,7 @@ class CliSurfaceTests(CliBase):
 
     def test_list_json(self):
         data = self.assert_json(self.run_cli("list", "--json"))
-        self.assertEqual(data["core"], sorted(M.core()))
+        self.assertEqual(data["core"], sorted(CORE_SERVERS))
         rows = {row["name"]: row for row in data["servers"]}
         self.assertEqual(len(rows), len(SERVERS))
         self.assertEqual(rows["github"]["state"], "active")

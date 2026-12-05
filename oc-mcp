@@ -263,6 +263,18 @@ def backup(path: Path) -> None:
     shutil.copy2(path, BACKUP / f"{path.name}.{stamp}")
 
 
+def _refuse_real_config_in_tests(path: Path) -> None:
+    """Test mode must never be able to rewrite the operator's real config."""
+    if not os.environ.get("OC_MCP_TEST_GUARD"):
+        return
+    real = (HOME / ".config/opencode").resolve()
+    try:
+        path.resolve().relative_to(real)
+    except ValueError:
+        return
+    fail(f"test guard: refusing to write {path}", 4)
+
+
 def save_pair(live: dict, manifest: dict | None) -> None:
     """Write tmp files first, then os.replace both — or replace neither."""
     targets: list[tuple[Path, dict]] = [(CONFIG, live)]
@@ -271,6 +283,7 @@ def save_pair(live: dict, manifest: dict | None) -> None:
     tmps: list[tuple[Path, Path]] = []
     try:
         for path, data in targets:
+            _refuse_real_config_in_tests(path)
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_name(path.name + ".tmp")
             payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
@@ -952,6 +965,8 @@ def cmd_reap(skip: bool, quiet: bool) -> int:
         expired = [n for n, ts in tx.expiry.items() if ts <= now and n in tx.table]
         gone = [n for n in tx.expiry if n not in tx.table]
         for name in expired:
+            if policy(name) == "core":
+                continue  # always-on servers are never reaped
             if not is_denied(tx.rules, name):
                 tx.hide([name], stop=stop_when_hidden())
         if expired or gone:
