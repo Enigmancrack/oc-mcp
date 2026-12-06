@@ -96,6 +96,25 @@ function skip(reason: string, score = 0): ActivationDecision {
 }
 
 /** Decide what one prompt should do. Never throws. */
+
+/** A short question ABOUT a server ("proc bezi scrapling") must not arm it. */
+const CONTROL_QUESTION =
+  /\b(proc|bezi|running|vypni|vypnout|stop|zastav|zapni|zapnout|aktiv|deaktiv|status|stav|uka|show|co je|co dela|what)\b/
+
+function foldAscii(value: string): string {
+  return String(value || "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+}
+
+export function isMetaQuestion(text: string, server: string): boolean {
+  const t = foldAscii(text)
+  if (t.length > 160) return false
+  if (!t.includes(foldAscii(server))) return false
+  return CONTROL_QUESTION.test(t)
+}
+
 export function decideActivation(input: DecideInput): ActivationDecision {
   try {
     const mode = normalizeMode(input?.mode)
@@ -113,7 +132,16 @@ export function decideActivation(input: DecideInput): ActivationDecision {
     if (!server) return skip("no-pick")
     if (score < SCORE_FLOOR) return skip("low-score", score)
 
-    const always = Array.isArray(input.always) ? input.always : CORE_SERVERS
+    if (input.pick?.server && isMetaQuestion(input.text, input.pick.server)) {
+    return {
+      action: "skip",
+      server: null,
+      score: input.pick.score,
+      line: null,
+      reason: "meta-question",
+    }
+  }
+  const always = Array.isArray(input.always) ? input.always : CORE_SERVERS
   if (always.includes(server)) return skip("core-server", score)
     if (active.includes(server)) return skip("already-active", score)
 
