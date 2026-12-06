@@ -16,7 +16,7 @@ Commands:
   oc-mcp list [--short] [--json]    table: policy, state, tools, connection
   oc-mcp policy                     core vs lazy
   oc-mcp status [--json]            live state + expiry entries + version
-  oc-mcp on <name...> [--ttl 30m] [--keep]
+  oc-mcp on <name...> [--ttl 10m] [--keep]
                                    activate (visible tools) + expiry entry; default 30m,
                                    --keep = no expiry
   oc-mcp off <name...> | --all      hide (connection stays), cancel expiry
@@ -664,7 +664,7 @@ def cmd_list(as_json: bool, short: bool) -> int:
     if short:
         print(f"active: {' '.join(active) or '-'}")
         print(f"off: {' '.join(off) or '-'}")
-        print("activate: oc-mcp on <name> [--ttl 30m]")
+        print("activate: oc-mcp on <name> [--ttl 10m]")
         return 0
     print(f"core active: {', '.join(core())}   (lazy servers hidden; stop them with --stop)")
     print(f"{'server':16s} {'policy':7s} {'state':7s} {'tools':>5s}  connection")
