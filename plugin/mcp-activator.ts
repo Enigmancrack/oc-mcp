@@ -173,6 +173,21 @@ function activate(server: string, ttlMinutes: number): { ok: boolean; ms: number
   }
 }
 
+/** Desktop popup so the operator can see that a server was armed (and turn it off). */
+function notify(message: string): void {
+  if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) return
+  try {
+    const child = spawn(
+      "notify-send",
+      ["-a", "oc-mcp", "-u", "normal", "-t", "8000", "MCP server", message],
+      { stdio: "ignore", detached: true },
+    )
+    child.unref()
+  } catch {
+    /* notification is best-effort */
+  }
+}
+
 function log(line: string): void {
   try {
     appendFileSync(LOG, `${new Date().toISOString()} ${line}\n`)
@@ -325,6 +340,9 @@ export default {
         // engine reloads, and this plugin may be torn down before it could log again.
         if (decision.line) event.system.push({ type: "text", text: decision.line })
         visited.add(server)
+        notify(
+          `${server} je aktivní (TTL 2 min). Az ho prestanes pouzivat:\noc-mcp off ${server}`,
+        )
         const result = activate(server, DEFAULT_TTL_MINUTES)
         if (!result.ok) {
           logDecision(current, turn.text, pick, "activate-failed", result.ms)
