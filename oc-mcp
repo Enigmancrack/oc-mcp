@@ -42,7 +42,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import NoReturn
 
-VERSION = "4.1.0"
+VERSION = "4.1.1"
 
 HOME = Path.home()
 CONFIG = Path(os.environ.get("OC_MCP_CONFIG") or HOME / ".config/opencode/opencode.json")
@@ -1351,15 +1351,67 @@ def command_args(spec: dict) -> list[str]:
 
 
 ENGINE_NAME = "opencode"
+# Wrapper words whose own name says nothing about the payload they exec. They are
+# unwrapped so `env FOO=1 timeout 5 snip run -- opencode serve` still surfaces the
+# engine; the payload words they carry are inspected exactly like plain argv.
+WRAPPER_NAMES = frozenset({
+    "env", "exec", "command", "builtin", "sudo", "doas", "su", "-su",
+    "nice", "ionice", "chrt", "taskset", "numactl", "stdbuf", "setsid", "nohup",
+    "timeout", "time", "flock", "watch", "strace", "ltrace", "valgrind",
+    "proxychains", "proxychains4", "faketime", "xvfb-run", "dbus-run-session",
+    "script", "unbuffer", "snip", "busybox", "npx", "bunx", "pnpx", "yarn",
+})
+# Wrappers whose first bare operand is a duration/count, not the command.
+NUMERIC_WRAPPERS = frozenset({"timeout", "chrt", "nice", "ionice", "taskset", "flock"})
+# Words inside one argv element: a shell `-c` payload is a whole command line,
+# so split it on whitespace, quotes and every shell separator (`;`, `|`, `&`, `(`).
+_WORD_SPLIT = re.compile(r"[^\s;|&()<>`'\"]+")
+
+
+def _engine_words(argv: list[str]) -> list[str]:
+    """Flatten argv into candidate words, unwrapping wrapper prefixes.
+
+    `/proc/<pid>/cmdline` already resolved quoting, but a payload can still hide
+    the engine behind separators (`sh -c '/usr/bin/opencode; true'`), so each
+    element is split into words and `key=value` pairs; leading wrappers are
+    dropped and a numeric operand (`timeout 5`, `flock 9`) is skipped so the real
+    command surfaces.
+    """
+    words: list[str] = []
+    for part in argv:
+        for word in _WORD_SPLIT.findall(part or ""):
+            word = word.strip("'\"")
+            if not word:
+                continue
+            words.append(word)
+            for piece in word.split("="):
+                piece = piece.strip("'\"")
+                if piece and piece != word:
+                    words.append(piece)
+    out: list[str] = []
+    index = 0
+    while index < len(words):
+        word = words[index]
+        base = os.path.basename(word.rstrip("/")).lower()
+        index += 1
+        if base in WRAPPER_NAMES or word in {"-", "--"}:
+            continue
+        if base in NUMERIC_WRAPPERS and word.isdigit():
+            continue  # the duration/count operand of a wrapper
+        out.append(word)
+    return out
 
 
 def engine_token(token: str) -> bool:
     """One argv element names the engine: `opencode`, `/usr/bin/opencode`,
-    `./opencode`, or a shell payload that runs it (`exec opencode serve`)."""
+    `./opencode`, `opencode-server`, or a shell payload that runs it
+    (`exec opencode serve`, `/usr/bin/opencode; true`)."""
     if not token:
         return False
-    for word in token.replace("=", " ").split():
-        if os.path.basename(word.rstrip("/")) == ENGINE_NAME:
+    for word in _engine_words([token]):
+        if ENGINE_NAME in word.lower():
+            return True
+        if os.path.basename(word.rstrip("/")).lower() == ENGINE_NAME:
             return True
     return False
 
@@ -1367,10 +1419,16 @@ def engine_token(token: str) -> bool:
 def is_engine_argv(argv: list[str]) -> bool:
     """True when ANY argv element names `opencode`, not only argv[0].
 
-    A wrapper keeps the engine out of argv[0] — `snip run -- opencode serve` —
-    so a basename-of-argv[0] check alone lets reconcile kill the engine.
+    A wrapper keeps the engine out of argv[0] — `snip run -- opencode serve`,
+    `env X=1 timeout 5 bash -c "opencode serve"` — so a basename-of-argv[0] check
+    alone lets reconcile kill the engine. Every element is normalized (wrappers
+    unwrapped, shell payloads split, basenames resolved) before the decision.
     """
-    return bool(argv) and any(engine_token(part) for part in argv)
+    if not argv:
+        return False
+    if any(ENGINE_NAME in word.lower() for word in _engine_words(argv)):
+        return True
+    return any(engine_token(part) for part in argv)
 
 
 def matches_command(argv: list[str], cmd: list[str]) -> bool:
