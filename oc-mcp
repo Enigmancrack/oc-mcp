@@ -58,7 +58,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import NoReturn
 
-VERSION = "3.2.2"
+VERSION = "3.2.3"
 
 HOME = Path.home()
 CONFIG = Path(os.environ.get("OC_MCP_CONFIG") or HOME / ".config/opencode/opencode.json")
@@ -745,6 +745,22 @@ def cmd_policy() -> int:
     return 0
 
 
+def notify_desktop(title: str, body: str) -> None:
+    """Best-effort desktop popup so the operator knows a server is armed."""
+    if os.environ.get("OC_MCP_TEST_GUARD"):
+        return
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return
+    try:
+        subprocess.Popen(
+            ["notify-send", "-a", "oc-mcp", "-t", "8000", title, body],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError:
+        pass
+
+
 def cmd_on(names: list[str], ttl: int | None, keep: bool, skip: bool, quiet: bool) -> int:
     updates = {name: (None if keep else int(time.time()) + int(ttl or DEFAULT_TTL))
                for name in names}
@@ -770,6 +786,13 @@ def cmd_on(names: list[str], ttl: int | None, keep: bool, skip: bool, quiet: boo
     if not quiet:
         suffix = "" if not missing else f" ({len(names) - len(missing)}/{len(names)} ready)"
         print(f"  ready in {elapsed:.1f}s{suffix}")
+        if not missing:
+            ttl_txt = "bez expirace" if keep else human_ttl(seconds)
+            notify_desktop(
+                "MCP server aktivni",
+                f"{', '.join(names)} ({ttl_txt}) - az ho prestanes pouzivat: "
+                f"oc-mcp off {' '.join(names)}",
+            )
     if missing:
         print(f"oc-mcp: warn: not connected after {elapsed:.1f}s: {', '.join(missing)}"
               " — `oc-mcp doctor`", file=sys.stderr)
