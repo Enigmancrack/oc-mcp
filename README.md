@@ -18,7 +18,7 @@ Hiding is the default and the main point: a dozen MCP servers cost thousands of 
 oc-mcp auto        # hide+stop everything that is not in `always`
 prompt: "open a pull request on github"
   → plugin: oc-mcp suggest → github
-  → oc-mcp on github --ttl 30m
+  → oc-mcp on github --ttl 10m
   → github tools are in the same request, and disappear again after 30 min
 ```
 
@@ -115,7 +115,7 @@ stripped. Copy it, edit names, done.
 | `policy` | `always` vs lazy |
 | `--version` | print the version and exit |
 | `status [--json]` | live state, expiries, version |
-| `on <name...> [--ttl 30m] [--keep]` | unhide, start, wait until connected |
+| `on <name...> [--ttl 10m] [--keep]` | unhide, start, wait until connected |
 | `off <name...>｜--all [--stop]` | hide (and stop, unless `--keep-running`) |
 | `auto [--stop]` | apply the policy to everything not in `always` |
 | `suggest <text...> [--top N] [--json]` | ranked servers |

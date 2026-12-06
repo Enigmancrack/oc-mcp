@@ -483,10 +483,10 @@ class CliStateTests(CliBase):
         rows = {row["server"]: row for row in data["expiry"]}
         self.assertEqual(rows["github"]["state"], "active")
 
-    def test_default_ttl_is_30m(self):
+    def test_default_ttl_is_10m(self):
         self.assertEqual(self.run_cli("on", "github").returncode, 0)
         expiry = json.loads((self.state / "expiry.json").read_text())
-        self.assertAlmostEqual(expiry["github"] - time.time(), 1800, delta=60)
+        self.assertAlmostEqual(expiry["github"] - time.time(), 600, delta=60)
 
     def test_off_cancels_expiry(self):
         self.assertEqual(self.run_cli("on", "github", "--ttl", "5m").returncode, 0)

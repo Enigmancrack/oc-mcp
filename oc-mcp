@@ -80,7 +80,7 @@ SETTINGS = Path(os.environ.get("OC_MCP_SETTINGS") or HOME / ".config/oc-mcp/conf
 SETTINGS_DEFAULTS = {
     "version": 1,
     "always": [],               # never hidden, never stopped
-    "ttl_minutes": 30,          # default TTL for `on`
+    "ttl_minutes": 10,          # default TTL for `on`
     "hidden_by_default": True,  # `auto` hides every server not in `always`
     "stop_when_hidden": True,   # True = hidden servers are stopped (RAM saved); --keep-running overrides
     "intents": None,            # path to an extra intent map, optional
@@ -116,7 +116,7 @@ TOOLS = {
     "mcp-shodan": 36, "packet-tracer": 111, "playwright": 25, "postgame": 4,
     "rust-anything": 31, "sandbox-mcp": 1, "scrapling": 16, "seznam": 10,
 }
-DEFAULT_TTL = 30 * 60
+DEFAULT_TTL = 10 * 60
 LOCK_ATTEMPTS = 50
 LOCK_DELAY = 0.1
 READY_INTERVAL = 0.25
@@ -585,46 +585,56 @@ def query_tokens(text: str) -> set[str]:
     return {stem(tok) for tok in tokens(text) if tok not in STOPWORDS and len(tok) >= 3}
 
 
-def suggest(text: str, top: int = 3) -> list[tuple[str, int]]:
-    """text -> [(server, score)].
-
-    Weighting: exact server name 4, name word 2, intent keyword 2, keyword stem 1,
-    tool-name word 3. Ties break on tool overlap, then name.
-    """
+def score_all(text: str) -> list[tuple[int, int, str, list[str]]]:
+    """text -> [(score, tool_hits, server, reasons)] sorted best first."""
     toks = query_tokens(text)
     if not toks:
         return []
     table = load_intents()
-    scored: list[tuple[int, int, str]] = []
+    scored: list[tuple[int, int, str, list[str]]] = []
     for name in target_servers(table):
         spec = table.get(name) or {}
         folded_name = fold(name)
         name_parts = {stem(p) for p in tokens(name.replace("_", " ").replace("-", " ")) if len(p) >= 3}
-        keywords = {stem(fold(str(k))) for k in (spec.get("keywords") or []) if k}
+        keywords = {stem(fold(str(k))): str(k) for k in (spec.get("keywords") or []) if k}
         tool_parts: set[str] = set()
         for tool in spec.get("tools") or []:
             tool_parts.update(stem(t) for t in tokens(str(tool)) if len(t) >= 4)
         score = 0
         tool_hits = 0
+        reasons: list[str] = []
         if folded_name in toks:
             score += 4
+            reasons.append(f"name={name}")
         for tok in toks:
-            if any(tok_match(tok, part) for part in name_parts):
-                score += 2
-            for key in keywords:
+            for part in sorted(name_parts):
+                if tok_match(tok, part):
+                    score += 2
+                    reasons.append(f"name:{part}")
+                    break
+            for key, raw in keywords.items():
                 if tok == key:
                     score += 2
-                elif tok_match(tok, key):
+                    reasons.append(f"kw:{raw}")
+                    break
+                if tok_match(tok, key):
                     score += 1
-            hits = sum(1 for part in tool_parts if tok_match(tok, part))
+                    reasons.append(f"kw~:{raw}")
+                    break
+            hits = sorted(part for part in tool_parts if tok_match(tok, part))
             if hits:
-                score += 3 * hits
-                tool_hits += hits
+                score += 3 * len(hits)
+                tool_hits += len(hits)
+                reasons.append("tool:" + ",".join(hits))
         if score:
-            scored.append((score, tool_hits, name))
+            scored.append((score, tool_hits, name, reasons))
     scored.sort(key=lambda row: (-row[0], -row[1], row[2]))
-    return [(name, score) for score, _hits, name in scored[: max(1, top)]]
+    return scored
 
+
+def suggest(text: str, top: int = 3) -> list[tuple[str, int]]:
+    """text -> [(server, score)]; see score_all for the weighting."""
+    return [(name, score) for score, _hits, name, _why in score_all(text)[: max(1, top)]]
 
 
 # ---------------------------------------------------------------- commands
@@ -743,7 +753,9 @@ def cmd_on(names: list[str], ttl: int | None, keep: bool, skip: bool, quiet: boo
         if keep:
             print("  ttl: none (--keep)")
         else:
-            print(f"  ttl: {human_ttl(int(ttl or DEFAULT_TTL))}")
+            seconds = int(ttl or DEFAULT_TTL)
+            until = time.strftime("%H:%M", time.localtime(time.time() + seconds))
+            print(f"  ttl: {human_ttl(seconds)} (off at {until})")
     poll = not skip and os.environ.get("OC_MCP_NO_RELOAD") != "1"
     if not changed:
         if not quiet:
@@ -812,6 +824,45 @@ def cmd_init(always: str = "", force: bool = False) -> int:
     print("      hidden servers stay connected (tools off) unless stop_when_hidden=true")
     print("      optional intent map: set \"intents\" to a JSON file (see intents/example.json)")
     return 0
+
+
+def cmd_why(args_text: list[str], as_json: bool) -> int:
+    query = " ".join(args_text).strip()
+    if not query:
+        fail('usage: oc-mcp why "<task>" [--json]')
+    rows = score_all(query)[:5]
+    if as_json:
+        payload = {
+            "query": query,
+            "tokens": sorted(query_tokens(query)),
+            "results": [
+                {"server": name, "score": score, "reasons": reasons}
+                for score, _hits, name, reasons in rows
+            ],
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+    if not rows:
+        print("no match — nothing in the intent map or server names matched")
+        return 0
+    print(f"query: {query}")
+    print(f"tokens: {' '.join(sorted(query_tokens(query))) or '-'}")
+    for score, _hits, name, reasons in rows:
+        print(f"  {name:16} {score:3}  {' '.join(reasons)}")
+    return 0
+
+
+def cmd_quick(args_text: list[str], ttl: int | None, quiet: bool) -> int:
+    query = " ".join(args_text).strip()
+    if not query:
+        fail('usage: oc-mcp quick "<task>" [--ttl 10m]')
+    picks = suggest(query, top=1)
+    if not picks:
+        fail("no match — run `oc-mcp list` and pick a server")
+    name, score = picks[0]
+    if not quiet:
+        print(f"quick: {name} (score {score})")
+    return cmd_on([name], ttl, False, False, quiet)
 
 
 def cmd_suggest(args_text: list[str], top: int, as_json: bool) -> int:
@@ -1127,6 +1178,15 @@ def build_parser() -> tuple[Parser, dict[str, argparse.ArgumentParser]]:
                     help="also stop the process (frees RAM, cold start 3-15 s)")
     sp.add_argument("--keep-running", action="store_true",
                     help="deprecated, staying connected is now the default")
+    sp = sub("why", "explain why a task maps to a server (score + reasons)")
+    sp.add_argument("text", nargs="+")
+    sp.add_argument("--json", action="store_true")
+
+    sp = sub("quick", "suggest and activate the best server in one step")
+    sp.add_argument("text", nargs="+")
+    sp.add_argument("--ttl", default=None, metavar="10m")
+    sp.add_argument("--json", action="store_true")
+
     sp = sub("suggest", "ranked servers for a task")
     sp.add_argument("text", nargs="*", metavar="text")
     sp.add_argument("--top", type=int, default=3, metavar="N")
@@ -1202,6 +1262,10 @@ def main(argv: list[str] | None = None) -> int:
                        bool(getattr(args, "stop", False)))
     if cmd == "auto":
         return cmd_auto(skip, quiet, bool(getattr(args, "stop", False)))
+    if cmd == "why":
+        return cmd_why(args.text, bool(args.json))
+    if cmd == "quick":
+        return cmd_quick(args.text, parse_ttl(args.ttl) if args.ttl else None, quiet)
     if cmd == "suggest":
         if args.top < 1:
             fail("--top must be >= 1")

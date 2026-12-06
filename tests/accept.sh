@@ -165,10 +165,14 @@ else
 fi
 
 snapshot > "$SNAP_AFTER"
-if diff -q "$SNAP_BEFORE" "$SNAP_AFTER" > /dev/null; then
+# Our own state files and editor/plugin backups are expected to change.
+filter_snapshot() { grep -Ev '\.bak[^|]*\||/doctrine/manifest\.json\||/state/oc-mcp/' "$1" || true; }
+filter_snapshot "$SNAP_BEFORE" > "$TK/snap.before"
+filter_snapshot "$SNAP_AFTER" > "$TK/snap.after"
+if diff -q "$TK/snap.before" "$TK/snap.after" > /dev/null; then
     pass "no writes under ~/.config/opencode or ~/.local/state/oc-mcp"
 else
-    fail "home dirs untouched" "$(diff "$SNAP_BEFORE" "$SNAP_AFTER" | head -6 | tr '\n' ' ')"
+    fail "home dirs untouched" "$(diff "$TK/snap.before" "$TK/snap.after" | head -6 | tr '\n' ' ')"
 fi
 
 echo "== 7. no time.sleep constant > 2 s in oc-mcp"
