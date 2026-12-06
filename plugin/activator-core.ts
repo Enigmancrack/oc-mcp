@@ -141,6 +141,19 @@ export function decideActivation(input: DecideInput): ActivationDecision {
       reason: "meta-question",
     }
   }
+  // A short message that merely names the server (no task keywords) must not arm it.
+  if (input.pick?.server && input.pick.score <= 5) {
+    const t = foldAscii(input.text)
+    if (t.length < 60 && t.includes(foldAscii(input.pick.server))) {
+      return {
+        action: "skip",
+        server: null,
+        score: input.pick.score,
+        line: null,
+        reason: "name-only",
+      }
+    }
+  }
   const always = Array.isArray(input.always) ? input.always : CORE_SERVERS
   if (always.includes(server)) return skip("core-server", score)
     if (active.includes(server)) return skip("already-active", score)
