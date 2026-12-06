@@ -5,8 +5,12 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   cli:
+    name: cli (python ${{ matrix.python }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -14,31 +18,58 @@ jobs:
         python: ["3.10", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - name: CLI test suite
-        env:
-          OC_MCP_NO_RELOAD: "1"
-        run: python3 tests/test_oc_mcp.py
-      - name: Acceptance checks
-        run: bash tests/accept.sh
-      - name: Shell syntax
+
+      - name: syntax and data files
         run: |
           bash -n install.sh
-          if [ -f scripts/deploy.sh ]; then bash -n scripts/deploy.sh; fi
+          python3 -c "import json; json.load(open('intents/cs-en.json'))"
+          python3 -c "import json; json.load(open('package.json'))"
+          test -f systemd/oc-mcp-reaper.service
+          test -f tests/zombie_proof.sh
+          test -f tests/activator_smoke.mjs
+
+      - name: unit + cli suite (includes the 30-sentence corpus)
+        env:
+          OC_MCP_NO_RELOAD: "1"
+        run: |
+          set -o pipefail
+          python3 tests/test_oc_mcp.py 2>&1 | tee suite.log
+
+      - name: sentence corpus gates (15 arm top-1, 15 stay inactive)
+        run: |
+          grep -q 'corpus arm: 15/15' suite.log
+          grep -q 'corpus guard: 15/15' suite.log
+          grep -q 'suggest accuracy: 100 %' suite.log
+
+      - name: zombie proof (a SIGTERM-ignoring server must die by SIGKILL)
+        run: bash tests/zombie_proof.sh
+
+      - name: acceptance gates
+        run: bash tests/accept.sh
 
   plugin:
+    name: plugin (tsc strict + activator smoke)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: oven-sh/setup-bun@v2
-      - name: Type-check the plugin
+        with:
+          bun-version: latest
+
+      - name: install typescript
+        run: npm install --no-save --no-audit --no-fund typescript @types/node
+
+      - name: tsc strict
         run: |
-          npm i -D typescript @types/node --silent
-          npx tsc --noEmit --strict --target es2022 --module commonjs --types node \
-            plugin/activator-core.ts plugin/mcp-activator.ts
-      - name: Plugin smoke test
+          node_modules/.bin/tsc --noEmit --strict --target es2022 \
+            --module commonjs --types node plugin/activator-core.ts plugin/mcp-activator.ts
+
+      - name: activator smoke
         env:
           OC_MCP_NO_RELOAD: "1"
           MCP_ACTIVATOR_SYNC: "1"

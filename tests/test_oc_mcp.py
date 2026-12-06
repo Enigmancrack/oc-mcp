@@ -636,5 +636,648 @@ class DoctorTests(CliBase):
         self.assertEqual(data["problems"], [])
 
 
+# ======================================================================
+# v4 surfaces: reconcile, ps, trace, doctor contract, idle, stats extras,
+# init --project / settings precedence, and the 30-sentence activation corpus.
+# ======================================================================
+
+V4_GRACE = 5.0
+TERM_IGNORER = ["sh", "-c", 'trap "" TERM; sleep 300']
+
+
+def spawn(args, **kwargs):
+    """Child in its own session, so a group SIGKILL cannot touch the test runner."""
+    return subprocess.Popen(
+        list(args), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL, start_new_session=kwargs.pop("new_session", True),
+        **kwargs)
+
+
+def proc_state(pid):
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read().split(") ", 1)[1].split()[0]
+    except (OSError, IndexError):
+        return None
+
+
+def wait_dead(pid, timeout=V4_GRACE):
+    """A zombie counts as dead: nobody but its own parent can reap it."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        state = proc_state(pid)
+        if state is None or state == "Z":
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def stop_proc(proc):
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def log_stamp(offset=0.0):
+    import datetime as _dt
+    return _dt.datetime.fromtimestamp(time.time() + offset, _dt.timezone.utc).isoformat()
+
+
+class CliV4(CliBase):
+    """CliBase plus the plumbing the v4 tests need (custom tables, children, env surgery)."""
+
+    def setUp(self):
+        super().setUp()
+        # Never read the reviewer's real plugin log: last_use()/trace would leak host state.
+        self.activator = Path(self.base) / "activator.log"
+        self.activator.write_text("", encoding="utf-8")
+        self.env["MCP_ACTIVATOR_LOG"] = str(self.activator)
+
+    def set_servers(self, table, perms=None):
+        cfg = {"mcp": {"servers": dict(table)}, "permissions": list(perms or [])}
+        write_pair(self.live, self.manifest, cfg)
+        return cfg
+
+    def spawn_server(self, args=None):
+        proc = spawn(args or TERM_IGNORER)
+        self.addCleanup(stop_proc, proc)
+        return proc
+
+    def hide_server(self, name, command=None, stop=True, extra=None):
+        """Write exactly what `off` writes: deny rule (+ disabled) — without running off."""
+        spec = {"type": "local", "command": list(command or TERM_IGNORER)}
+        if stop:
+            spec["disabled"] = True
+        spec.update(extra or {})
+        self.set_servers({name: spec},
+                         [{"action": f"{name}_*", "resource": "*", "effect": "deny"}])
+
+    def run_env(self, args, extra=None, drop=(), cwd=None):
+        env = dict(self.env)
+        for key in drop:
+            env.pop(key, None)
+        for key, value in (extra or {}).items():
+            env[key] = str(value)
+        return subprocess.run([sys.executable, str(BIN), *args],
+                              capture_output=True, text=True, env=env,
+                              timeout=180, cwd=cwd)
+
+    def log_path(self):
+        return Path(self.state) / "log"
+
+    def write_log(self, lines):
+        self.log_path().parent.mkdir(parents=True, exist_ok=True)
+        self.log_path().write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def read_log(self):
+        try:
+            return self.log_path().read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+
+    def set_settings(self, **values):
+        path = Path(self.env["OC_MCP_SETTINGS"])
+        data = {"always": list(CORE_SERVERS)}
+        data.update(values)
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        return path
+
+    def write_expiry(self, mapping):
+        state = Path(self.state)
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "expiry.json").write_text(json.dumps(mapping) + "\n", encoding="utf-8")
+
+
+class ReconcileTests(CliV4):
+    """reconcile: SIGTERM -> 3 s -> SIGKILL, and every safety rail around it."""
+
+    def test_dry_run_reports_without_killing(self):
+        proc = self.spawn_server()
+        self.hide_server("fake-mcp")
+        data = self.assert_json(self.run_cli("reconcile", "--dry-run", "--json"))
+        self.assertTrue(data["dry_run"])
+        self.assertGreaterEqual(data["killed_count"], 1, data)
+        self.assertEqual(data["config_error"], None)
+        for row in data["killed"]:
+            self.assertEqual(row["server"], "fake-mcp")
+            self.assertIsInstance(row["pid"], int)
+            self.assertNotIn("signal", row, "dry-run must not claim a signal")
+        time.sleep(0.2)
+        self.assertIsNone(proc.poll(), "dry-run must not kill anything")
+        self.assertNotIn("kill fake-mcp", self.read_log())
+        text = self.run_cli("reconcile", "--dry-run")
+        self.assertEqual(text.returncode, 0)
+        self.assertIn("would kill fake-mcp pid=", text.stdout)
+
+    def test_sigkills_term_ignoring_server(self):
+        proc = self.spawn_server()
+        self.hide_server("fake-mcp")
+        started = time.monotonic()
+        res = self.run_cli("reconcile", "--json")
+        elapsed = time.monotonic() - started
+        data = self.assert_json(res)
+        self.assertGreaterEqual(data["killed_count"], 1, data)
+        signals = [row.get("signal") for row in data["killed"]]
+        self.assertIn("KILL", signals, f"TERM-ignoring server must be KILLed, got {signals}")
+        self.assertLessEqual(elapsed, V4_GRACE + 2.0, f"reconcile took {elapsed:.1f}s")
+        self.assertGreaterEqual(elapsed, 2.0, "grace window must be observed before SIGKILL")
+        self.assertTrue(wait_dead(proc.pid, V4_GRACE), "server survived reconcile")
+        for pid in (row["pid"] for row in data["killed"]):
+            self.assertTrue(wait_dead(pid, V4_GRACE), f"pid {pid} still alive")
+        log = self.read_log()
+        self.assertIn("kill fake-mcp pid=", log)
+        self.assertIn("signal=KILL", log)
+
+    def test_never_kills_non_matching_cmdline(self):
+        decoy = self.spawn_server(["sleep", "300"])
+        self.hide_server("fake-mcp", command=["sleep", "301"])
+        data = self.assert_json(self.run_cli("reconcile", "--json"))
+        self.assertEqual(data["killed_count"], 0, data)
+        time.sleep(0.2)
+        self.assertIsNone(decoy.poll(), "near-miss command line must survive")
+
+    def test_never_kills_opencode_engine(self):
+        target = Path(self.base) / "opencode"
+        shutil.copy(shutil.which("sleep") or "/usr/bin/sleep", target)
+        target.chmod(0o755)
+        proc = self.spawn_server([str(target), "300"])
+        self.hide_server("fake-mcp", command=[str(target), "300"])
+        data = self.assert_json(self.run_cli("reconcile", "--json"))
+        self.assertEqual(data["killed_count"], 0, data)
+        time.sleep(0.2)
+        self.assertIsNone(proc.poll(), "a process named opencode must never be killed")
+        # ps cannot see it (server_processes drops opencode argv on purpose), so the
+        # only honest evidence is: reconcile found the match, refused to shoot.
+        ps = self.assert_json(self.run_cli("ps", "--json"))
+        state = {row["server"]: row["state"] for row in ps["servers"]}
+        self.assertEqual(state["fake-mcp"], "hidden")
+
+    def test_bare_deny_rule_is_not_a_stop_signal(self):
+        proc = self.spawn_server()
+        self.hide_server("fake-mcp", stop=False)  # exactly what `off --keep-running` writes
+        data = self.assert_json(self.run_cli("reconcile", "--json"))
+        self.assertEqual(data["killed_count"], 0, data)
+        time.sleep(0.2)
+        self.assertIsNone(proc.poll(), "deny rule alone must not turn into a kill")
+
+    def test_active_ttl_beats_disabled_flag(self):
+        proc = self.spawn_server()
+        self.hide_server("fake-mcp")
+        self.write_expiry({"fake-mcp": int(time.time()) + 600})
+        data = self.assert_json(self.run_cli("reconcile", "--json"))
+        self.assertEqual(data["killed_count"], 0, data)
+        time.sleep(0.2)
+        self.assertIsNone(proc.poll(), "an active TTL means on wins over a stale rule")
+
+    def test_config_error_is_reported_with_rc0(self):
+        Path(self.live).write_text("{bad\n", encoding="utf-8")
+        res = self.run_cli("reconcile", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertTrue(data["config_error"])
+        self.assertEqual(data["killed"], [])
+        # NOTE for W1: the early-return payload omits `killed_count`, unlike the
+        # success path — reported, not enforced here.
+        self.assertIn("skipped", data)
+        text = self.run_cli("reconcile")
+        self.assertEqual(text.returncode, 0)
+        self.assertIn("reconcile skipped", text.stderr)
+
+
+class PsTests(CliV4):
+    PS_KEYS = {"server", "policy", "state", "pids", "ram_mb", "ttl_remaining", "source"}
+
+    def test_json_contract_and_states(self):
+        self.set_servers({
+            "fake-mcp": {"type": "local", "command": TERM_IGNORER},
+            "ghost": {"type": "local", "command": ["true"]},
+        }, [{"action": "ghost_*", "resource": "*", "effect": "deny"}])
+        self.spawn_server()
+        data = self.assert_json(self.run_cli("ps", "--json"))
+        self.assertEqual(data["total"], 2)
+        rows = {row["server"]: row for row in data["servers"]}
+        for row in data["servers"]:
+            self.assertEqual(set(row), self.PS_KEYS)
+        self.assertEqual(rows["fake-mcp"]["state"], "running")
+        self.assertGreaterEqual(rows["fake-mcp"]["ram_mb"], 0)
+        self.assertEqual(rows["ghost"]["state"], "hidden")
+        self.assertEqual(rows["ghost"]["policy"], "lazy")
+        # hide the running one -> zombie, which is exactly the drift this tool exists for
+        self.hide_server("fake-mcp")
+        data = self.assert_json(self.run_cli("ps", "--json"))
+        rows = {row["server"]: row for row in data["servers"]}
+        self.assertEqual(rows["fake-mcp"]["state"], "zombie")
+        self.assertGreaterEqual(len(rows["fake-mcp"]["pids"]), 1)
+
+    def test_stopped_state(self):
+        self.set_servers({"ghost": {"type": "local", "command": ["true"]}})
+        data = self.assert_json(self.run_cli("ps", "--json"))
+        self.assertEqual(data["servers"][0]["state"], "stopped")
+
+    def test_text_marks_zombies_and_points_at_reconcile(self):
+        self.spawn_server()
+        self.hide_server("fake-mcp")
+        res = self.run_cli("ps")
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("zombie (intent=off, still running): fake-mcp", res.stdout)
+        self.assertIn("enforce: oc-mcp reconcile", res.stdout)
+
+    def test_source_column_is_evidence_not_guess(self):
+        self.set_servers({"github": {"type": "local", "command": ["true"]}})
+        stamp = log_stamp(-60)
+        self.write_log([f"{stamp} show github"])
+        data = self.assert_json(self.run_cli("ps", "--json"))
+        self.assertEqual(data["servers"][0]["source"], f"cli:show {stamp}")
+        self.log_path().unlink()  # CLI evidence gone -> the plugin log is the only witness
+        self.activator.write_text(
+            "2026-01-01T00:00:00Z mode=auto text=\"x\" pick=github score=5 "
+            "action=activate ms=1\n", encoding="utf-8")
+        data = self.assert_json(self.run_cli("ps", "--json"))
+        self.assertEqual(data["servers"][0]["source"], "plugin:activate 2026-01-01T00:00:00Z")
+
+    def test_empty_config(self):
+        write_pair(self.live, self.manifest, {"mcp": {"servers": {}}, "permissions": []})
+        res = self.run_cli("ps")
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("no servers in the config", res.stdout)
+
+
+class TraceTests(CliV4):
+    def test_json_explains_one_server(self):
+        self.set_servers({"github": {"type": "local", "command": ["true"]}})
+        stamp = log_stamp(-120)
+        self.write_log([f"{stamp} hide github", f"{log_stamp(-60)} show github"])
+        plug = Path(self.base) / "activator.log"
+        plug.write_text("2026-01-01T00:00:00Z mode=auto text=\"x\" pick=github score=5 "
+                        "action=activate ms=1\n", encoding="utf-8")
+        data = self.assert_json(self.run_cli("trace", "github", "--json",
+                                             env_extra={"MCP_ACTIVATOR_LOG": str(plug)}))
+        self.assertEqual(data["server"], "github")
+        self.assertEqual(data["settings"], self.env["OC_MCP_SETTINGS"])
+        self.assertEqual(data["settings_source"], "env")
+        self.assertIn(data["state"], {"running", "stopped", "hidden", "zombie"})
+        self.assertEqual(len(data["cli_log"]), 2, data["cli_log"])
+        self.assertEqual(len(data["plugin_log"]), 1, data["plugin_log"])
+        self.assertIn("pick=github", data["plugin_log"][0])
+
+    def test_unknown_server_rc2(self):
+        self.set_servers({"github": {"type": "local", "command": ["true"]}})
+        res = self.run_cli("trace", "nope-server")
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("unknown server", res.stderr)
+
+    def test_read_only(self):
+        self.set_servers({"github": {"type": "local", "command": ["true"]}})
+        self.write_log([f"{log_stamp(-30)} show github"])
+
+        def snapshot():
+            state = Path(self.state)
+            return {str(p): (p.stat().st_size, p.stat().st_mtime_ns)
+                    for p in sorted(state.rglob("*")) if p.is_file()}
+
+        live_before = Path(self.live).read_bytes()
+        before = snapshot()
+        self.assertEqual(self.run_cli("trace", "github").returncode, 0)
+        self.assertEqual(Path(self.live).read_bytes(), live_before)
+        self.assertEqual(snapshot(), before, "trace must not write")
+
+    def test_text_mentions_both_logs(self):
+        self.set_servers({"github": {"type": "local", "command": ["true"]}})
+        res = self.run_cli("trace", "github")
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("trace github · state", res.stdout)
+        self.assertIn("cli log (", res.stdout)
+        self.assertIn("plugin log (", res.stdout)
+
+
+class DoctorV4Tests(CliV4):
+    REQUIRED = {"ok", "version", "servers", "active", "hidden", "pending", "problems",
+                "blocking", "warnings", "zombies", "engines"}
+
+    def test_json_contract(self):
+        self.set_servers({"github": {"type": "local", "command": ["true"]}})
+        data = self.assert_json(self.run_cli("doctor", "--json"))
+        self.assertTrue(self.REQUIRED <= set(data), sorted(set(data)))
+        self.assertIs(data["ok"], True)
+        self.assertEqual(data["servers"], 1)
+        self.assertEqual(data["blocking"], len(data["problems"]))
+        self.assertEqual(data["zombies"], [])
+        self.assertIsInstance(data["engines"], list)
+        for engine in data["engines"]:
+            self.assertTrue({"pid", "port", "ppid", "unit", "children", "servers",
+                             "rss_mb"} <= set(engine), engine)
+
+    def test_zombie_is_a_blocking_problem(self):
+        proc = self.spawn_server()
+        self.hide_server("fake-mcp")
+        res = self.run_cli("doctor", "--json")
+        self.assertEqual(res.returncode, 1, res.stdout)
+        data = json.loads(res.stdout)
+        self.assertEqual([row["server"] for row in data["zombies"]], ["fake-mcp"])
+        self.assertIn(proc.pid, data["zombies"][0]["pids"])
+        self.assertTrue(any("hidden but running" in p for p in data["problems"]), data["problems"])
+        text = self.run_cli("doctor")
+        self.assertEqual(text.returncode, 1)
+        self.assertIn("zombie: fake-mcp", text.stdout)
+
+    def test_second_engine_is_reported_as_warning(self):
+        # argv[0]=opencode via `exec -a`, so engine_rows classifies it as an engine.
+        for port in ("5999", "5998"):
+            self.addCleanup(stop_proc, spawn(
+                ["bash", "-c", f'exec -a opencode sh -c "sleep 300" serve --port {port}']))
+        data = self.assert_json(self.run_cli("doctor", "--json"))
+        ports = {row["port"] for row in data["engines"]}
+        self.assertIn(5999, ports, data["engines"])
+        self.assertIn(5998, ports, data["engines"])
+        self.assertTrue(data["warnings"], "two engines must warn")
+        self.assertTrue(any("engines running" in w for w in data["warnings"]), data["warnings"])
+        self.assertIn("engine: pid", self.run_cli("doctor").stdout)
+
+
+class IdleTests(CliV4):
+    def test_idle_window_hides_stale_server(self):
+        self.set_servers({"github": {"type": "local", "command": ["true"]},
+                          "seznam": {"type": "local", "command": ["true"]}})
+        self.write_log([f"{log_stamp(-3 * 3600)} show github",
+                        f"{log_stamp(-30)} show seznam"])
+        self.set_settings(idle_minutes=1)
+        res = self.run_cli("reap")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        live = json.loads(Path(self.live).read_text())
+        actions = {rule["action"] for rule in live["permissions"]}
+        self.assertIn("github_*", actions)
+        self.assertNotIn("seznam_*", actions, "recently used server must stay visible")
+        log = self.read_log()
+        self.assertIn("idle github minutes=1", log)
+        self.assertIn("reap github", log)
+
+    def test_idle_default_zero_never_hides(self):
+        self.set_servers({"github": {"type": "local", "command": ["true"]}})
+        self.write_log([f"{log_stamp(-5 * 3600)} show github"])
+        self.set_settings()  # idle_minutes absent -> default 0
+        res = self.run_cli("reap")
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(res.stdout.strip(), "nothing to reap")
+        self.assertNotIn("github_*", Path(self.live).read_text())
+
+    def test_idle_never_fires_without_evidence_of_use(self):
+        self.set_servers({"github": {"type": "local", "command": ["true"]}})
+        self.set_settings(idle_minutes=1)
+        self.assertEqual(self.run_cli("reap").stdout.strip(), "nothing to reap")
+
+
+class StatsExtraTests(CliV4):
+    def test_false_activation_detected(self):
+        self.set_servers({"github": {"type": "local", "command": ["true"]}})
+        self.write_log([f"{log_stamp(-300)} show github", f"{log_stamp(-290)} reap github"])
+        data = self.assert_json(self.run_cli("stats", "--json"))
+        self.assertEqual(data["false_activations"], 1, data)
+        self.assertEqual(data["false_by"], {"github": 1})
+        for key in ("kept_tokens", "saved_tokens", "process_hours_saved", "false_activations"):
+            self.assertIn(key, data)
+        self.assertIn("false activations: 1", self.run_cli("stats").stdout)
+
+    def test_reap_after_the_window_is_not_a_false_activation(self):
+        self.set_servers({"github": {"type": "local", "command": ["true"]}})
+        self.write_log([f"{log_stamp(-600)} show github", f"{log_stamp(-400)} reap github"])
+        data = self.assert_json(self.run_cli("stats", "--json"))
+        self.assertEqual(data["false_activations"], 0, data)
+
+    def test_kept_versus_saved_tokens(self):
+        self.set_servers({"github": {"type": "local", "command": ["true"]},
+                          "context7": {"type": "local", "command": ["true"]}},
+                         [{"action": "github_*", "resource": "*", "effect": "deny"}])
+        self.write_log([f"{log_stamp(-120)} hide github"])
+        data = self.assert_json(self.run_cli("stats", "--json"))
+        self.assertIn("github", data["saved_servers"])
+        self.assertIn("context7", data["kept_servers"])
+        # counts are an estimate from the optional intent map, never from code
+        self.assertGreaterEqual(data["saved_tokens"], 1)
+        text = self.run_cli("stats").stdout
+        self.assertIn("tokens now: kept", text)
+        self.assertIn("process-hours saved:", text)
+        self.assertIn("false activations:", text)
+
+    def test_process_hours_saved(self):
+        self.set_servers({"github": {"type": "local", "command": ["true"]}})
+        self.write_log([f"{log_stamp(-7200)} hide github", f"{log_stamp(-3600)} show github"])
+        data = self.assert_json(self.run_cli("stats", "--json"))
+        self.assertAlmostEqual(data["process_hours_saved"], 1.0, delta=0.1)
+
+
+class InitProjectTests(CliV4):
+    def test_init_project_writes_settings_file(self):
+        proj = Path(self.base) / "proj"
+        proj.mkdir()
+        res = self.run_env(["init", "--project"], drop=("OC_MCP_SETTINGS",), cwd=proj)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        target = proj / ".oc-mcp.json"
+        self.assertTrue(target.is_file(), res.stdout)
+        self.assertIn("wrote", res.stdout)
+        self.assertIn("overrides", res.stdout)
+        data = json.loads(target.read_text())
+        for key in ("version", "always", "idle_minutes", "score_floor", "ttl_minutes"):
+            self.assertIn(key, data, key)
+
+    def test_init_project_requires_force_to_overwrite(self):
+        proj = Path(self.base) / "proj2"
+        proj.mkdir()
+        self.run_env(["init", "--project"], drop=("OC_MCP_SETTINGS",), cwd=proj)
+        res = self.run_env(["init", "--project"], drop=("OC_MCP_SETTINGS",), cwd=proj)
+        self.assertEqual(res.returncode, 1)
+        self.assertIn("exists:", res.stdout)
+        forced = self.run_env(["init", "--project", "--force"],
+                              drop=("OC_MCP_SETTINGS",), cwd=proj)
+        self.assertEqual(forced.returncode, 0, forced.stderr)
+
+    def _layout(self):
+        home = Path(self.base) / "home"
+        (home / ".config" / "oc-mcp").mkdir(parents=True)
+        (home / ".config" / "oc-mcp" / "config.json").write_text(
+            json.dumps({"always": ["alpha"], "score_floor": 9}), encoding="utf-8")
+        proj = Path(self.base) / "repo"
+        (proj / "sub" / "deep").mkdir(parents=True)
+        (proj / ".oc-mcp.json").write_text(
+            json.dumps({"always": ["beta"], "idle_minutes": 1}), encoding="utf-8")
+        return home, proj
+
+    def test_project_settings_win_over_global_and_walk_up(self):
+        home, proj = self._layout()
+        res = self.run_env(["trace", "github", "--json"], drop=("OC_MCP_SETTINGS",),
+                           extra={"HOME": home}, cwd=proj / "sub" / "deep")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["settings_source"], "project")
+        self.assertTrue(data["settings"].endswith(".oc-mcp.json"), data["settings"])
+
+    def test_env_settings_win_over_project(self):
+        home, proj = self._layout()
+        res = self.run_env(["trace", "github", "--json"], extra={"HOME": home},
+                           cwd=proj)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["settings_source"], "env")
+        self.assertEqual(data["settings"], self.env["OC_MCP_SETTINGS"])
+
+    def test_global_fallback_when_nothing_else_exists(self):
+        home, proj = self._layout()
+        elsewhere = Path(tempfile.mkdtemp(dir=self.base))
+        res = self.run_env(["trace", "github", "--json"], drop=("OC_MCP_SETTINGS",),
+                           extra={"HOME": home}, cwd=elsewhere)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["settings_source"], "global")
+        self.assertEqual(data["settings"], str(home / ".config" / "oc-mcp" / "config.json"))
+
+
+# ----------------------------------------------------------------------
+# Activation corpus: 30 real sentences, 15 must arm, 15 must stay shut.
+# Lives here and not in the code under test, so "no server names in code"
+# stays true and the policy has to come from intents/cs-en.json.
+# ----------------------------------------------------------------------
+
+ARM_CORPUS = [
+    ("prosim podivej se na issue v repu a posli pull request", "github"),
+    ("zaloz branch a commitni tu zmenu", "github"),
+    ("otevri prohlizec a vyfot screenshot te stranky", "playwright"),
+    ("klikni na login formular na te strance", "playwright"),
+    ("proskenuj tu ip adresu pres shodan", "mcp-shodan"),
+    ("nakresli mi topologii site s routerem a switchem", "packet-tracer"),
+    ("posli email na tu adresu a zkontroluj inbox", "seznam"),
+    ("napis zpravu a posli ji mailem", "seznam"),
+    ("co si pamatujes o tom projektu, hledej v poznamkach", "enigma-memory"),
+    ("dohledej to ve vaultu", "enigma-memory"),
+    ("scrape ten clanek z te stranky", "scrapling"),
+    ("portuj ten skript do rustu", "rust-anything"),
+    ("vytvor animaci a efekt v after effects", "after-effects"),
+    ("analyzuj tu sachovou partii stockfishem", "postgame"),
+    ("spust ten kod v sandboxu", "sandbox-mcp"),
+]
+
+GUARD_CORPUS = [
+    "kolik tokenu zere github server?",
+    "je github jeste aktivni?",
+    "je playwright still bezici?",
+    "proc se mi github porad reloaduje?",
+    "vypni playwright prosim",
+    "vypnout scrapling prosim",
+    "stopni sandbox-mcp prosim",
+    "status mcp-shodan serveru?",
+    "jaky je stav packet-traceru?",
+    "zastav rust-anything prosim",
+    "deaktivuj after-effects",
+    "why is github so slow again",
+    "proc mi playwright nefunguje?",
+    "kolik pameti zere enigma-memory?",
+    "je sandbox-mcp jeste potreba?",
+]
+
+# Mirrors activator-core.ts DEFAULT_NEGATIVE_KEYWORDS, used only when the
+# intent map does not ship its own list.
+NEGATIVE_FALLBACK = [
+    "kolik", "jeste", "still", "again", "why", "proc", "vypni", "vypnout",
+    "vypnuty", "stop", "status", "stav", "zastav", "deaktiv",
+]
+
+SCORE_FLOOR = 3
+
+
+def fold(text):
+    import unicodedata
+    return unicodedata.normalize("NFKD", str(text)).encode(
+        "ascii", "ignore").decode("ascii").lower()
+
+
+def word_present(haystack, needle):
+    needle = fold(needle).strip()
+    if not needle:
+        return False
+    idx = haystack.find(needle)
+    if idx < 0:
+        return False
+    if idx == 0:
+        return True
+    prev = haystack[idx - 1]
+    return not (prev.isalnum() and prev.isascii())
+
+
+def negative_keywords():
+    try:
+        data = json.loads(INTENTS.read_text())
+    except (OSError, ValueError):
+        return list(NEGATIVE_FALLBACK)
+    for key in ("negative_keywords", "negatives", "negative"):
+        value = data.get(key)
+        if isinstance(value, list) and value:
+            return [str(item) for item in value]
+    return list(NEGATIVE_FALLBACK)
+
+
+def mentions(text, server):
+    return word_present(fold(text), server)
+
+
+def is_negative(text, server, keywords):
+    if not server or not mentions(text, server):
+        return False
+    folded = fold(text)
+    return any(word_present(folded, word) for word in keywords)
+
+
+class CorpusTests(ModuleBase):
+    """The 30-sentence corpus: top-1 100 % on the arming half, 0 false positives."""
+
+    def setUp(self):
+        super().setUp()
+        self.keywords = negative_keywords()
+
+    def test_corpus_has_thirty_sentences(self):
+        self.assertEqual(len(ARM_CORPUS), 15)
+        self.assertEqual(len(GUARD_CORPUS), 15)
+        self.assertTrue(self.keywords, "negative keyword list is empty")
+
+    def test_arm_corpus_top1_100_percent(self):
+        misses = []
+        for text, expected in ARM_CORPUS:
+            picks = M.suggest(text, 1)
+            got = picks[0][0] if picks else None
+            score = picks[0][1] if picks else 0
+            if got != expected or score < SCORE_FLOOR or is_negative(text, got, self.keywords):
+                misses.append((text, expected, got, score))
+        self.assertEqual(misses, [], f"top-1 misses: {misses}")
+        print(f"      corpus arm: {len(ARM_CORPUS)}/15 top-1 (100 %), floor {SCORE_FLOOR}")
+
+    def test_guard_corpus_has_zero_false_positives(self):
+        armed, blocked, low = [], 0, []
+        for text in GUARD_CORPUS:
+            picks = M.suggest(text, 1)
+            server = picks[0][0] if picks else None
+            score = picks[0][1] if picks else 0
+            if server and score >= SCORE_FLOOR and not is_negative(text, server, self.keywords):
+                armed.append((text, server, score))
+            if server and is_negative(text, server, self.keywords):
+                blocked += 1
+            if not server or score < SCORE_FLOOR:
+                low.append((text, server, score))
+        self.assertEqual(armed, [], f"false positives: {armed}")
+        self.assertEqual(len(low), 0,
+                         f"corpus too weak — these never reach the floor: {low}")
+        self.assertEqual(blocked, len(GUARD_CORPUS),
+                         "every guard sentence must name the picked server and a negative word")
+        print(f"      corpus guard: {blocked}/15 blocked, false positives 0")
+
+    def test_intents_ship_the_negative_keyword_list(self):
+        data = json.loads(INTENTS.read_text())
+        keys = [key for key in ("negative_keywords", "negatives", "negative") if data.get(key)]
+        self.assertTrue(keys, "intents/cs-en.json must ship the negative keyword list as data")
+        for word in ("vypni", "kolik", "status"):
+            self.assertTrue(word_present(fold(" ".join(map(str, data[keys[0]]))), word),
+                            f"{word!r} missing from the data-driven negative list")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,5 +1,21 @@
 {
   "version": 1,
+  "negative_keywords": [
+    "kolik",
+    "jeste",
+    "still",
+    "again",
+    "why",
+    "proc",
+    "vypni",
+    "vypnout",
+    "vypnuty",
+    "stop",
+    "status",
+    "stav",
+    "zastav",
+    "deaktiv"
+  ],
   "servers": {
     "enigma-memory": {
       "tools": ["remember", "search_notes", "memory_context", "read_note", "recent_notes", "graph_neighbors"],

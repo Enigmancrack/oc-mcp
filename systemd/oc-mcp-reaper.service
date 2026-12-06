@@ -5,8 +5,11 @@ After=default.target
 
 [Service]
 Type=oneshot
-# reap = hide expired activations (idempotent, no reload when nothing expired)
+# reap = hide expired + idle activations (idempotent, no reload when nothing expired)
 ExecStart=%h/.local/bin/oc-mcp reap
+# reconcile = enforce intent on reality: SIGTERM the process tree of every server
+# that should be stopped, 3 s grace, then SIGKILL. Never touches the engine.
+ExecStart=%h/.local/bin/oc-mcp reconcile --quiet
 # prune = rotate the log above 1 MiB, drop backups older than 30 days
 ExecStart=%h/.local/bin/oc-mcp prune
 Nice=10

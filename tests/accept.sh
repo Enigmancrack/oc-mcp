@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Acceptance gate for oc-mcp v2 — implements CONTRACT.md "Acceptance" (items 1-7).
+# Acceptance gate for oc-mcp v4. Every check is a user-visible promise from
+# /tmp/opencode/oc-mcp-v4-goal.md; rc=0 only when all of them hold.
 #
-# rc=0 only when every check passes. Everything runs with OC_MCP_NO_RELOAD=1 against
-# mkdtemp fixtures; ~/.config/opencode and ~/.local/state/oc-mcp are only stat()ed,
-# never written (item 6 verifies that with a before/after snapshot).
+# Everything runs with OC_MCP_NO_RELOAD=1 OC_MCP_TEST_GUARD=1 against mkdtemp
+# fixtures. ~/.config/opencode, ~/.config/oc-mcp and ~/.local/state/oc-mcp are
+# only stat()ed, never written (check 15 proves that with a before/after snapshot).
 #
-# Run: bash tests/accept.sh          (BIN override: OC_MCP_BIN=/path/to/oc-mcp)
+# Run from the repo: bash tests/accept.sh      (OC_MCP_BIN=/path/to/oc-mcp overrides)
 set -u
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -13,8 +14,10 @@ BIN="${OC_MCP_BIN:-$ROOT/oc-mcp}"
 PY="${PYTHON:-python3}"
 BUN="${BUN:-$(command -v bun || true)}"
 [ -n "$BUN" ] || BUN="/home/enigma/.bun1314/bin/bun"
-TK="$(mktemp -d "${TMPDIR:-/tmp}/oc-mcp-accept.XXXXXX")"
-trap 'rm -rf "$TK"' EXIT
+TS="$(command -v tsc || true)"
+[ -n "$TS" ] || [ -x "$ROOT/node_modules/.bin/tsc" ] && TS="$ROOT/node_modules/.bin/tsc"
+T="$(mktemp -d "${TMPDIR:-/tmp}/oc-mcp-accept.XXXXXX")"
+trap 'rm -rf "$T"' EXIT
 
 PASS=0
 FAIL=0
@@ -24,170 +27,273 @@ note() { printf '      %s\n' "$1"; }
 
 [ -f "$BIN" ] || { echo "accept: oc-mcp not found at $BIN" >&2; exit 2; }
 
-# --- fixture: isolated config + manifest + state, stub `opencode` on PATH ----------
-FX="$TK/fx"
-mkdir -p "$FX/state" "$TK/bin"
-cat > "$TK/bin/opencode" <<'STUB'
+# --- fixture ------------------------------------------------------------------------
+FX="$T/fx"
+mkdir -p "$FX/state" "$T/bin"
+cat > "$T/bin/opencode" <<'STUB'
 #!/bin/sh
+# `opencode mcp list` -> one line per configured server; `reload` -> ok.
 if [ "$1" = "mcp" ] && [ "$2" = "list" ]; then
-  for s in enigma-memory context7 scrapling seznam sandbox-mcp github postgame \
-           after-effects packet-tracer playwright mcp-shodan rust-anything; do
-    echo "$s connected"
-  done
+  for s in alpha-tools beta-remote gamma-remote; do echo "$s connected"; done
   exit 0
 fi
 exit 0
 STUB
-chmod 755 "$TK/bin/opencode"
+chmod 755 "$T/bin/opencode"
+printf '#!/bin/sh\nexit 0\n' > "$T/bin/systemctl"
+chmod 755 "$T/bin/systemctl"
 
-"$PY" - "$FX" <<'FIXTURE'
+cat > "$FX/opencode.json" <<'JSON'
+{
+  "mcp": {
+    "servers": {
+      "alpha-tools": {"type": "local", "command": ["true"]},
+      "beta-remote": {"type": "remote", "url": "https://example.invalid/mcp"},
+      "gamma-remote": {"type": "remote", "url": "https://example.invalid/gamma"}
+    }
+  },
+  "permissions": []
+}
+JSON
+"$PY" - "$FX/opencode.json" "$FX/manifest.json" <<'PY'
 import json, sys
-from pathlib import Path
-fx = Path(sys.argv[1])
-names = ("enigma-memory context7 scrapling seznam sandbox-mcp github postgame "
-         "after-effects packet-tracer playwright mcp-shodan rust-anything").split()
-cfg = {"mcp": {"servers": {n: {"type": "local", "command": ["true"]} for n in names}},
-       "permissions": []}
-(fx / "opencode.json").write_text(json.dumps(cfg, indent=2) + "\n")
-(fx / "manifest.json").write_text(json.dumps({"config": cfg}, indent=2) + "\n")
-FIXTURE
+cfg = json.load(open(sys.argv[1]))
+json.dump({"config": cfg}, open(sys.argv[2], "w"), indent=2)
+PY
+echo '{"always": ["alpha-tools"]}' > "$FX/settings.json"
 
 export OC_MCP_NO_RELOAD=1
+export OC_MCP_TEST_GUARD=1
 export OC_MCP_CONFIG="$FX/opencode.json"
 export OC_MCP_MANIFEST="$FX/manifest.json"
 export OC_MCP_STATE="$FX/state"
-export OC_MCP_INTENTS="$ROOT/mcp-intents.json"
-export OC_MCP_REAPER_UNIT="$TK/no-reaper.timer"
-export PATH="$TK/bin:$PATH"
+export OC_MCP_INTENTS="$ROOT/intents/cs-en.json"
+export OC_MCP_REAPER_UNIT="$T/no-reaper.timer"
+export MCP_ACTIVATOR_LOG="$T/activator.log"
+export PATH="$T/bin:$PATH"
+# OC_MCP_SETTINGS is deliberately NOT exported: tests/test_oc_mcp.py resolves
+# settings at import, and a stray export would desync M.core() from the fixture.
+
+cli() { OC_MCP_SETTINGS="$FX/settings.json" "$PY" "$BIN" "$@"; }
 
 snapshot() {
-    {
-        find "$HOME/.config/opencode" -maxdepth 2 -type f -printf '%p|%T@|%s\n' 2>/dev/null
-        find "$HOME/.local/state/oc-mcp" -maxdepth 2 -type f -printf '%p|%T@|%s\n' 2>/dev/null
-    } | sort
+    find "$HOME/.config/opencode" "$HOME/.config/oc-mcp" "$HOME/.local/state/oc-mcp" \
+        -maxdepth 2 -type f -printf '%p|%T@|%s\n' 2>/dev/null | sort
 }
-SNAP_BEFORE="$TK/home.before"
-SNAP_AFTER="$TK/home.after"
-snapshot > "$SNAP_BEFORE"
+snapshot > "$T/home.before"
 
-echo "== 1. python3 tests/test_oc_mcp.py -> 0 failures, 0 errors"
-( cd "$ROOT" && "$PY" tests/test_oc_mcp.py ) > "$TK/tests.log" 2>&1
-if [ $? -eq 0 ]; then
-    pass "test suite (12/12 suggest + diacritics included)"
+# --- 1-3. the test suite, the corpus and the suggest accuracy ------------------------
+echo "== 1. python3 tests/test_oc_mcp.py"
+( cd "$ROOT" && "$PY" tests/test_oc_mcp.py ) > "$T/tests.log" 2>&1
+RC=$?
+if [ "$RC" -eq 0 ]; then
+    pass "test suite green ($(grep -oE 'Ran [0-9]+ tests' "$T/tests.log" | tail -1))"
 else
-    fail "test suite" "see $TK/tests.log (kept: $(cp "$TK/tests.log" /tmp/opencode/t3-tests.log 2>/dev/null && echo /tmp/opencode/t3-tests.log || echo "$TK/tests.log"))"
-    note "$(tail -n 3 "$TK/tests.log" | tr '\n' ' ')"
+    cp "$T/tests.log" /tmp/opencode/t3-tests.log 2>/dev/null || true
+    fail "test suite" "rc=$RC, log /tmp/opencode/t3-tests.log or $T/tests.log"
+    note "$(grep -E '^(FAIL|ERROR):' "$T/tests.log" | head -3 | tr '\n' ' ')"
 fi
 
-echo "== 3. bun tests/activator_smoke.mjs -> rc=0"
+if grep -q 'corpus arm: 15/15 top-1 (100 %)' "$T/tests.log" \
+   && grep -q 'corpus guard: 15/15 blocked, false positives 0' "$T/tests.log"; then
+    pass "activation corpus 30/30 (15 arm @ top-1, 15 guarded, 0 false positives)"
+else
+    fail "activation corpus" "$(grep -E 'corpus (arm|guard)' "$T/tests.log" | tr '\n' ' ')"
+fi
+
+if grep -q 'suggest accuracy: 100 % (12/12)' "$T/tests.log"; then
+    pass "suggest top-1 12/12 on the shipped intent map"
+else
+    fail "suggest accuracy" "$(grep 'suggest accuracy' "$T/tests.log" | tr '\n' ' ')"
+fi
+
+# --- 4. plugin smoke -----------------------------------------------------------------
+echo "== 2. bun tests/activator_smoke.mjs"
 if [ ! -f "$ROOT/tests/activator_smoke.mjs" ]; then
-    fail "plugin smoke test" "tests/activator_smoke.mjs missing"
+    fail "plugin smoke" "tests/activator_smoke.mjs missing"
 elif [ ! -x "$BUN" ]; then
-    echo "SKIP  plugin smoke test (bun not installed; the CI plugin job covers it)"
-elif OC_MCP_BIN="$BIN" "$BUN" "$ROOT/tests/activator_smoke.mjs" > "$TK/smoke.log" 2>&1; then
-    pass "plugin smoke test (auto hit, hint, off)"
+    note "SKIP plugin smoke (bun not installed; the CI plugin job covers it)"
+elif OC_MCP_NO_RELOAD=1 MCP_ACTIVATOR_SYNC=1 OC_MCP_BIN="$BIN" \
+     "$BUN" "$ROOT/tests/activator_smoke.mjs" > "$T/smoke.log" 2>&1; then
+    pass "plugin smoke ($(grep -cE '^  ok' "$T/smoke.log") assertions)"
 else
-    fail "plugin smoke test" "see $TK/smoke.log"
-    note "$(tail -n 3 "$TK/smoke.log" | tr '\n' ' ')"
+    fail "plugin smoke" "see $T/smoke.log: $(tail -2 "$T/smoke.log" | tr '\n' ' ')"
 fi
 
-echo "== 4. help rc=0; connect rc=2; on --ttl 5m rc=2"
-"$PY" "$BIN" help > "$TK/help.out" 2>&1
-if [ $? -eq 0 ] && grep -q 'usage' "$TK/help.out"; then
+# --- 5. proofs -----------------------------------------------------------------------
+echo "== 3. tests/zombie_proof.sh"
+if bash "$ROOT/tests/zombie_proof.sh" > "$T/zombie.log" 2>&1; then
+    pass "zombie proof ($(grep -oE '[0-9]+/[0-9]+ checks passed' "$T/zombie.log" | tail -1))"
+else
+    fail "zombie proof" "$(grep '^FAIL' "$T/zombie.log" | head -3 | tr '\n' ' ')"
+fi
+
+echo "== 4. tests/foreign_proof.sh"
+if bash "$ROOT/tests/foreign_proof.sh" > "$T/foreign.log" 2>&1; then
+    pass "foreign proof ($(grep -oE '[0-9]+ checks, [0-9]+ failed' "$T/foreign.log" | tail -1))"
+else
+    fail "foreign proof" "$(grep '^FAIL' "$T/foreign.log" | head -3 | tr '\n' ' ')"
+fi
+
+# --- 6-9. CLI contract ---------------------------------------------------------------
+echo "== 5. help / removed verbs / ttl misuse"
+cli help > "$T/help.out" 2>&1
+if [ $? -eq 0 ] && grep -q 'usage' "$T/help.out"; then
     pass "help rc=0"
 else
-    fail "help rc=0" "rc=$? out=$(head -c 120 "$TK/help.out")"
+    fail "help rc=0" "$(head -c 120 "$T/help.out")"
 fi
-"$PY" "$BIN" connect github > "$TK/connect.out" 2>&1
+cli connect alpha-tools > "$T/connect.out" 2>&1
 RC=$?
-if [ "$RC" -eq 2 ] && grep -qi 'hint' "$TK/connect.out"; then
-    pass "connect removed -> rc=2 with hint"
+if [ "$RC" -eq 2 ] && grep -qi 'hint' "$T/connect.out"; then
+    pass "connect removed -> rc=2 with a hint"
 else
-    fail "connect rc=2 with hint" "rc=$RC out=$(head -c 160 "$TK/connect.out")"
+    fail "connect rc=2" "rc=$RC $(head -c 140 "$T/connect.out")"
 fi
-"$PY" "$BIN" on --ttl 5m > "$TK/ttl.out" 2>&1
-RC=$?
-if [ "$RC" -eq 2 ]; then
-    pass "on --ttl without name -> rc=2"
+cli on --ttl 5m > "$T/ttl.out" 2>&1
+if [ $? -eq 2 ]; then
+    pass "on --ttl without a name -> rc=2"
 else
-    fail "on --ttl 5m -> rc=2" "rc=$RC out=$(head -c 160 "$TK/ttl.out")"
+    fail "on --ttl 5m -> rc=2" "$(head -c 140 "$T/ttl.out")"
 fi
 
-echo "== 5. doctor --json: pending expiry rc=0, injected corrupt file rc=1"
-"$PY" - "$FX/state/expiry.json" <<'PENDING'
-import json, sys, time
-from pathlib import Path
-Path(sys.argv[1]).write_text(json.dumps({"github": int(time.time()) + 1800}))
-PENDING
-"$PY" "$BIN" doctor --json > "$TK/doc_pending.json" 2>&1
+echo "== 6. doctor / ps / trace --json contracts"
+cli doctor --json > "$T/doc.json" 2>&1
 RC=$?
-if [ "$RC" -eq 0 ] && "$PY" - "$TK/doc_pending.json" <<'JSON'
+if [ "$RC" -eq 0 ] && "$PY" - "$T/doc.json" <<'PY'
 import json, sys
-data = json.load(open(sys.argv[1]))
-ok = data.get("ok") is True and data.get("problems") == [] and len(data.get("pending", [])) == 1
-raise SystemExit(0 if ok else 1)
-JSON
+d = json.load(open(sys.argv[1]))
+keys = {"ok", "version", "servers", "active", "hidden", "pending", "problems",
+        "blocking", "warnings", "zombies", "engines"}
+ok = (keys <= set(d) and d["ok"] is True and d["servers"] == 3
+      and d["zombies"] == [] and d["blocking"] == len(d["problems"]))
+sys.exit(0 if ok else 1)
+PY
 then
-    pass "doctor --json rc=0 with one pending expiry"
+    pass "doctor --json contract (ok/servers/zombies/engines/problems)"
 else
-    fail "doctor pending rc=0" "rc=$RC payload=$(head -c 200 "$TK/doc_pending.json")"
+    fail "doctor --json contract" "rc=$RC $(head -c 240 "$T/doc.json")"
 fi
 
-cp "$FX/opencode.json" "$TK/opencode.json.good"
-printf '{bad json\n' > "$FX/opencode.json"
-"$PY" "$BIN" doctor --json > "$TK/doc_corrupt.json" 2>&1
+cli ps --json > "$T/ps.json" 2>&1
 RC=$?
-cp "$TK/opencode.json.good" "$FX/opencode.json"
-if [ "$RC" -eq 1 ] && "$PY" - "$TK/doc_corrupt.json" <<'JSON'
+if [ "$RC" -eq 0 ] && "$PY" - "$T/ps.json" <<'PY'
 import json, sys
-data = json.load(open(sys.argv[1]))
-ok = data.get("ok") is False and any("corrupt" in p.lower() for p in data.get("problems", []))
-raise SystemExit(0 if ok else 1)
-JSON
+d = json.load(open(sys.argv[1]))
+keys = {"server", "policy", "state", "pids", "ram_mb", "ttl_remaining", "source"}
+rows = d["servers"]
+ok = (d["total"] == 3 and rows and all(set(r) == keys for r in rows)
+      and all(r["state"] in ("running", "hidden", "stopped", "zombie") for r in rows))
+sys.exit(0 if ok else 1)
+PY
 then
-    pass "doctor --json rc=1 with injected corrupt file"
+    pass "ps --json contract (state/pids/ram/ttl/source)"
 else
-    fail "doctor corrupt rc=1" "rc=$RC payload=$(head -c 200 "$TK/doc_corrupt.json")"
+    fail "ps --json contract" "rc=$RC $(head -c 240 "$T/ps.json")"
 fi
-rm -f "$FX/state/expiry.json"
 
-echo "== 6. git status lists only repo files; no writes under ~/.config or ~/.local"
+cli trace alpha-tools --json > "$T/trace.json" 2>&1
+RC=$?
+if [ "$RC" -eq 0 ] && "$PY" - "$T/trace.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+sys.exit(0 if {"server", "settings", "settings_source", "state", "cli_log",
+               "plugin_log"} <= set(d) else 1)
+PY
+then
+    pass "trace --json contract (settings source + both logs)"
+else
+    fail "trace --json contract" "rc=$RC $(head -c 240 "$T/trace.json")"
+fi
+cli trace nope-tools > "$T/trace2.out" 2>&1
+if [ $? -eq 2 ] && grep -q 'unknown server' "$T/trace2.out"; then
+    pass "trace unknown server -> rc=2"
+else
+    fail "trace unknown rc=2"
+fi
+
+# --- 10-11. init --project and settings precedence -----------------------------------
+echo "== 7. init --project + settings precedence"
+PROJ="$T/proj"
+mkdir -p "$PROJ/sub" "$T/home/.config/oc-mcp"
+echo '{"always": ["alpha-tools"], "score_floor": 9}' > "$T/home/.config/oc-mcp/config.json"
+( cd "$PROJ" && env -u OC_MCP_SETTINGS OC_MCP_CONFIG="$OC_MCP_CONFIG" \
+    OC_MCP_MANIFEST="$OC_MCP_MANIFEST" OC_MCP_STATE="$OC_MCP_STATE" \
+    OC_MCP_NO_RELOAD=1 OC_MCP_TEST_GUARD=1 OC_MCP_REAPER_UNIT="$OC_MCP_REAPER_UNIT" \
+    "$PY" "$BIN" init --project ) > "$T/init.out" 2>&1
+RC=$?
+if [ "$RC" -eq 0 ] && [ -f "$PROJ/.oc-mcp.json" ] \
+   && "$PY" -c 'import json,sys;d=json.load(open(sys.argv[1]));sys.exit(0 if {"always","idle_minutes","score_floor","ttl_minutes"} <= set(d) else 1)' "$PROJ/.oc-mcp.json"; then
+    pass "init --project writes .oc-mcp.json with the full settings surface"
+else
+    fail "init --project" "rc=$RC $(head -c 200 "$T/init.out")"
+fi
+( cd "$PROJ" && env -u OC_MCP_SETTINGS "$PY" "$BIN" init --project ) > "$T/init2.out" 2>&1
+if [ $? -eq 1 ] && grep -q 'exists:' "$T/init2.out"; then
+    pass "init --project refuses to overwrite without --force (rc=1)"
+else
+    fail "init --project overwrite guard" "$(head -c 200 "$T/init2.out")"
+fi
+
+( cd "$PROJ/sub" && env -u OC_MCP_SETTINGS HOME="$T/home" \
+    OC_MCP_CONFIG="$OC_MCP_CONFIG" OC_MCP_MANIFEST="$OC_MCP_MANIFEST" \
+    OC_MCP_STATE="$OC_MCP_STATE" OC_MCP_NO_RELOAD=1 OC_MCP_TEST_GUARD=1 \
+    "$PY" "$BIN" trace alpha-tools --json ) > "$T/prec.json" 2>&1
+if "$PY" - "$T/prec.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+sys.exit(0 if d["settings_source"] == "project"
+         and d["settings"].endswith(".oc-mcp.json") else 1)
+PY
+then
+    pass "nearest .oc-mcp.json wins over the global config (walk up from cwd)"
+else
+    fail "project settings precedence" "$(head -c 240 "$T/prec.json")"
+fi
+
+# --- 12-14. hygiene ------------------------------------------------------------------
+echo "== 8. hygiene: no writes outside the repo, no long sleeps"
 if git -C "$ROOT" rev-parse --git-dir > /dev/null 2>&1; then
-    git -C "$ROOT" status --porcelain > "$TK/git.status"
-    if grep -Eq '^(.. )?(/|[A-Za-z]:)|\.\./|/home/' "$TK/git.status"; then
-        fail "git status paths" "$(grep -E '\.\./|/home/' "$TK/git.status" | head -3 | tr '\n' ' ')"
+    git -C "$ROOT" status --porcelain > "$T/git.status"
+    if grep -Eq '^(.. )?(/|[A-Za-z]:)|\.\./|/home/' "$T/git.status"; then
+        fail "git status paths" "$(grep -E '\.\./|/home/' "$T/git.status" | head -2 | tr '\n' ' ')"
     else
-        pass "git status --porcelain lists only repo-relative files"
-        sed 's/^/      /' "$TK/git.status"
+        pass "git status --porcelain lists only repo-relative files ($(wc -l < "$T/git.status") modified)"
     fi
 else
     fail "git status" "$ROOT is not a git repo"
 fi
 
-snapshot > "$SNAP_AFTER"
-# Our own state files and editor/plugin backups are expected to change.
-filter_snapshot() { grep -Ev '\.bak[^|]*\||/doctrine/manifest\.json\||/state/oc-mcp/' "$1" || true; }
-filter_snapshot "$SNAP_BEFORE" > "$TK/snap.before"
-filter_snapshot "$SNAP_AFTER" > "$TK/snap.after"
-if diff -q "$TK/snap.before" "$TK/snap.after" > /dev/null; then
-    pass "no writes under ~/.config/opencode or ~/.local/state/oc-mcp"
+snapshot > "$T/home.after"
+if diff -q "$T/home.before" "$T/home.after" > /dev/null; then
+    pass "no writes under ~/.config/opencode, ~/.config/oc-mcp or ~/.local/state/oc-mcp"
 else
-    fail "home dirs untouched" "$(diff "$TK/snap.before" "$TK/snap.after" | head -6 | tr '\n' ' ')"
+    fail "home dirs untouched" "$(diff "$T/home.before" "$T/home.after" | head -4 | tr '\n' ' ')"
 fi
 
-echo "== 7. no time.sleep constant > 2 s in oc-mcp"
-if "$PY" - "$BIN" <<'SLEEP'
+if "$PY" - "$BIN" <<'PY'
 import re, sys
 text = open(sys.argv[1], encoding="utf-8").read()
 bad = [float(v) for v in re.findall(r"time\.sleep\(\s*([0-9]+(?:\.[0-9]+)?)\s*\)", text)
        if float(v) > 2]
 print(f"      sleep constants: {sorted(set(bad)) or 'none > 2s'}")
-raise SystemExit(1 if bad else 0)
-SLEEP
+sys.exit(1 if bad else 0)
+PY
 then
-    pass "no constant sleep > 2 s"
+    pass "no constant sleep > 2 s in oc-mcp"
 else
     fail "sleep > 2 s found"
+fi
+
+# --- 15. plugin types ----------------------------------------------------------------
+echo "== 9. tsc --noEmit --strict plugin/*.ts"
+if [ -z "$TS" ] || [ ! -x "$TS" ]; then
+    note "SKIP tsc (not installed)"
+elif ( cd "$ROOT" && "$TS" --noEmit --strict --target es2022 --module commonjs \
+       --moduleResolution node --types node plugin/*.ts ) > "$T/tsc.log" 2>&1; then
+    pass "plugin typecheck clean"
+else
+    fail "tsc" "$(head -3 "$T/tsc.log" | tr '\n' ' ')"
 fi
 
 echo

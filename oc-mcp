@@ -1,44 +1,27 @@
 #!/usr/bin/env python3
-"""oc-mcp v2 — MCP servers connected but inactive; the model activates them on request.
+"""oc-mcp — a policy layer that keeps MCP servers out of the context until they are needed.
 
-Every configured server stays CONNECTED (process up, no start latency). Context cost is
-removed with a permission rule instead of `disabled`: `<server>_*` -> deny hides all of
-that server's tools and its instruction block from the model, while the connection and
-its state stay alive. Activating = remove the rule; the engine reloads the catalog, the
-process never restarts.
+Every server from your `opencode.json` is either always visible or hidden behind a
+permission rule (`<server>_*` -> deny). Hidden servers can stay connected (fast, costs
+RAM) or be stopped (`mcp.servers.<name>.disabled = true`, frees RAM, cold start 3-15 s).
 
-Policy (`oc-mcp auto`, idempotent):
-  core   — active: enigma-memory, context7, scrapling
-  lazy   — connected but hidden: everything else, until `oc-mcp on <name>`
+The tool never hardcodes server names: policy lives in ~/.config/oc-mcp/config.json
+(or the nearest .oc-mcp.json), intents and negative keywords live in the intent map.
 
 Commands:
-  oc-mcp help [cmd]                usage (rc=0; unknown cmd -> rc=2)
+  oc-mcp help [cmd]                 usage (rc=0; unknown cmd -> rc=2)
   oc-mcp list [--short] [--json]    table: policy, state, tools, connection
-  oc-mcp policy                     core vs lazy
+  oc-mcp policy                     always-on vs lazy
   oc-mcp status [--json]            live state + expiry entries + version
-  oc-mcp on <name...> [--ttl 10m] [--keep]
-                                   activate (visible tools) + expiry entry; default 30m,
-                                   --keep = no expiry
-  oc-mcp off <name...> | --all      hide (connection stays), cancel expiry
-  oc-mcp auto                       apply the policy above
-  oc-mcp suggest <text...> [--top N] [--json]
-                                   ranked servers from mcp-intents.json (diacritics folded)
-  oc-mcp doctor [--json]            consistency check; rc=1 only on real problems
-  oc-mcp stats [--days N] [--json]  activation counts from the log
-  oc-mcp reap                       hide servers whose expiry passed (idempotent)
-  oc-mcp prune                      rotate log > 1 MiB, drop backups older than 30 d
-
-`connect` / `disconnect` are gone (rc=2 with a hint): the design keeps every server
-connected, so there is nothing to connect — use `on` / `off`.
-
-The rule list is written to BOTH the live config and doctrine/manifest.json, so
-`oc-heal` / `opencode-doctrine apply` do not revert it. Every read-modify-write runs
-under one flock; both files are written through a same-directory tmp + os.replace.
-Backup: ~/.local/state/oc-mcp/backup/. Log: ~/.local/state/oc-mcp/log.
-Expiry: ~/.local/state/oc-mcp/expiry.json. Lock: ~/.local/state/oc-mcp/lock.
-
-Env: OC_MCP_CONFIG, OC_MCP_MANIFEST, OC_MCP_STATE, OC_MCP_INTENTS, OC_MCP_NO_RELOAD=1.
-Exit: 0 ok · 1 doctor problems · 2 usage/unknown · 3 lock busy · 4 config error.
+  oc-mcp on <names...> [--ttl 10m] [--keep]
+  oc-mcp off <names...>|--all [--stop]
+  oc-mcp auto [--stop]              hide everything that is not in `always`
+  oc-mcp suggest "<task>" [--top N] [--json]
+  oc-mcp why "<task>" [--json]      score + the keywords that matched
+  oc-mcp quick "<task>" [--ttl N]   suggest + on in one step
+  oc-mcp reconcile [--dry-run] [--json]
+  oc-mcp ps [--json] / trace <name>
+  oc-mcp doctor [--json] / stats / reap / prune / init [--project]
 """
 
 from __future__ import annotations
@@ -49,6 +32,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -58,7 +42,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import NoReturn
 
-VERSION = "3.2.6"
+VERSION = "4.0.0"
 
 HOME = Path.home()
 CONFIG = Path(os.environ.get("OC_MCP_CONFIG") or HOME / ".config/opencode/opencode.json")
@@ -77,14 +61,43 @@ INTENTS = Path(os.environ.get("OC_MCP_INTENTS") or HOME / ".config/opencode/mcp-
 
 # User policy — nothing here is repo-specific. Created by `oc-mcp init`.
 SETTINGS = Path(os.environ.get("OC_MCP_SETTINGS") or HOME / ".config/oc-mcp/config.json")
+SETTINGS_SOURCE = "env" if os.environ.get("OC_MCP_SETTINGS") else "global"
+PROJECT_FILE = ".oc-mcp.json"
 SETTINGS_DEFAULTS = {
     "version": 1,
     "always": [],               # never hidden, never stopped
     "ttl_minutes": 10,          # default TTL for `on`
     "hidden_by_default": True,  # `auto` hides every server not in `always`
     "stop_when_hidden": True,   # True = hidden servers are stopped (RAM saved); --keep-running overrides
+    "idle_minutes": 0,          # >0: `reap` also hides servers unused for this long (0 = off)
+    "cooldown_minutes": 10,     # plugin: never auto-arm a server it just turned off
+    "score_floor": 3,           # plugin: minimum intent score before it arms anything
     "intents": None,            # path to an extra intent map, optional
 }
+
+
+def project_settings(start: Path | None = None) -> Path | None:
+    """Nearest `.oc-mcp.json` walking up from `start` (default: cwd)."""
+    try:
+        here = (start or Path.cwd()).resolve()
+    except OSError:
+        return None
+    for folder in (here, *here.parents):
+        candidate = folder / PROJECT_FILE
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def resolve_settings_path(start: Path | None = None) -> tuple[Path, str]:
+    """OC_MCP_SETTINGS > nearest project file > user config (spec order)."""
+    env = os.environ.get("OC_MCP_SETTINGS")
+    if env:
+        return Path(env).expanduser(), "env"
+    found = project_settings(start)
+    if found is not None:
+        return found, "project"
+    return HOME / ".config/oc-mcp/config.json", "global"
 
 
 def load_settings() -> dict:
@@ -96,6 +109,13 @@ def load_settings() -> dict:
     except (OSError, json.JSONDecodeError):
         pass
     return data
+
+
+def setting_int(key: str) -> int:
+    try:
+        return max(0, int(float(load_settings().get(key, 0) or 0)))
+    except (TypeError, ValueError):
+        return 0
 
 
 def core() -> tuple[str, ...]:
@@ -111,11 +131,16 @@ LOG = STATE / "log"
 EXPIRY = STATE / "expiry.json"
 LOCK = STATE / "lock"
 
-TOOLS = {
-    "after-effects": 20, "context7": 2, "enigma-memory": 13, "github": 92,
-    "mcp-shodan": 36, "packet-tracer": 111, "playwright": 25, "postgame": 4,
-    "rust-anything": 31, "sandbox-mcp": 1, "scrapling": 16, "seznam": 10,
-}
+def tool_counts() -> dict[str, int]:
+    """Per-server tool counts come from the optional intent map, never from code."""
+    out: dict[str, int] = {}
+    for name, spec in load_intents().items():
+        tools = spec.get("tools") if isinstance(spec, dict) else None
+        if isinstance(tools, list):
+            out[name] = len(tools)
+    return out
+
+
 DEFAULT_TTL = 10 * 60
 LOCK_ATTEMPTS = 50
 LOCK_DELAY = 0.1
@@ -654,7 +679,7 @@ def cmd_list(as_json: bool, short: bool) -> int:
             "policy": policy(name),
             "state": "hidden" if is_denied(rules, name) else "active",
             "connection": conn,
-            "tools": TOOLS.get(name, "?"),
+            "tools": tool_counts().get(name, "?"),
         })
     if as_json:
         print(json.dumps({"core": sorted(core()), "servers": rows}, indent=2))
@@ -796,6 +821,8 @@ def cmd_on(names: list[str], ttl: int | None, keep: bool, skip: bool, quiet: boo
     if missing:
         print(f"oc-mcp: warn: not connected after {elapsed:.1f}s: {', '.join(missing)}"
               " — `oc-mcp doctor`", file=sys.stderr)
+        # a failed `on` leaves the intent half-applied: enforce the rest of the policy
+        reconcile(quiet=True)
     return 0
 
 
@@ -805,7 +832,7 @@ def should_keep_running(explicit_stop: bool = False) -> bool:
 
 
 def cmd_off(names: list[str], all_lazy: bool, skip: bool, quiet: bool,
-            keep_running: bool = False) -> int:
+            stop: bool = False) -> int:
     live, err = try_load(CONFIG)
     if err:
         fail(f"invalid JSON in {CONFIG}: {err}", 4)
@@ -814,35 +841,46 @@ def cmd_off(names: list[str], all_lazy: bool, skip: bool, quiet: bool,
         names = [n for n in table if policy(n) != "core"]
     if not names:
         fail("usage: oc-mcp off <name> | --all")
-    apply_cfg(names, True, should_keep_running(keep_running), skip, quiet,
+    apply_cfg(names, True, not (stop or stop_when_hidden()), skip, quiet,
               expiry={n: None for n in names})
+    # hiding wrote intent; make the OS agree before we return
+    reconcile(quiet=True)
     return 0
 
 
-def cmd_auto(skip: bool, quiet: bool, keep_running: bool = False) -> int:
+def cmd_auto(skip: bool, quiet: bool, stop: bool = False) -> int:
     live, err = try_load(CONFIG)
     if err:
         fail(f"invalid JSON in {CONFIG}: {err}", 4)
     names = [n for n in servers(live) if policy(n) != "core"]
     if names:
-        apply_cfg(names, True, should_keep_running(keep_running), skip, quiet,
+        apply_cfg(names, True, not (stop or stop_when_hidden()), skip, quiet,
                   expiry={n: None for n in names})
+        reconcile(quiet=True)
     elif not quiet:
         print("no change")
     return 0
 
 
-def cmd_init(always: str = "", force: bool = False) -> int:
-    """Write the user policy file; no server names are hardcoded anywhere."""
-    if SETTINGS.exists() and not force:
-        print(f"exists: {SETTINGS} (use --force to overwrite)")
+def cmd_init(always: str = "", force: bool = False, project: bool = False) -> int:
+    """Write the user (or project) policy file; no server names are hardcoded."""
+    if project:
+        target = Path.cwd() / PROJECT_FILE
+    else:
+        env = os.environ.get("OC_MCP_SETTINGS")
+        target = Path(env).expanduser() if env else HOME / ".config/oc-mcp/config.json"
+    if target.exists() and not force:
+        print(f"exists: {target} (use --force to overwrite)")
+        return 1
     else:
         names = [n.strip() for n in always.split(",") if n.strip()]
         data = dict(SETTINGS_DEFAULTS)
         data["always"] = names
-        SETTINGS.parent.mkdir(parents=True, exist_ok=True)
-        SETTINGS.write_text(json.dumps(data, indent=2) + "\n")
-        print(f"wrote {SETTINGS}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(data, indent=2) + "\n")
+        print(f"wrote {target}")
+    if project:
+        print(f"this project now overrides {HOME / '.config/oc-mcp/config.json'}")
     print("next: `oc-mcp auto` hides every server that is not in `always`")
     print("      hidden servers stay connected (tools off) unless stop_when_hidden=true")
     print("      optional intent map: set \"intents\" to a JSON file (see intents/example.json)")
@@ -984,17 +1022,43 @@ def doctor() -> tuple[int, dict]:
     if reaper:
         problems.append(reaper)
 
+    procs = proc_table()
+    zombies = zombie_rows(procs)
+    for row in zombies:
+        problems.append(
+            f"{row['server']}: hidden but running (pid {', '.join(map(str, row['pids']))})"
+            " — `oc-mcp reconcile`"
+        )
+    engines = engine_rows(procs)
+    warnings = engine_warnings(engines)
+    # An extra engine matters when it actually runs servers from this config; a
+    # bare second engine is reported (warnings + engines) but is not a state lie.
+    if engines:
+        primary_pid = min(row["pid"] for row in engines)
+        for row in engines:
+            if row["pid"] == primary_pid or not row["servers"]:
+                continue
+            problems.append(
+                f"{', '.join(row['servers'])} also runs under engine pid {row['pid']}"
+                f" (port {row['port'] or 'default'}, {row['unit'] or 'unknown unit'})"
+            )
+    blocking = len(problems)
+
     active = [n for n in table if not is_denied(rules, n)]
     payload = {
-        "ok": not problems,
+        "ok": not blocking,
         "version": VERSION,
         "servers": len(table),
         "active": len(active),
         "hidden": len(table) - len(active),
         "pending": pending,
         "problems": problems,
+        "blocking": blocking,
+        "warnings": warnings,
+        "zombies": zombies,
+        "engines": engines,
     }
-    return (0 if not problems else 1), payload
+    return (0 if not blocking else 1), payload
 
 
 def cmd_doctor(as_json: bool) -> int:
@@ -1008,7 +1072,16 @@ def cmd_doctor(as_json: bool) -> int:
         print("reaper: not deployed — scripts/deploy.sh installs the 1/min timer")
     for row in payload["pending"]:
         print(f"pending expiry: {row['server']} in {row['remaining']}s ({row['expires']})")
-    if payload["problems"]:
+    for row in payload["zombies"]:
+        print(f"zombie: {row['server']} pid {', '.join(map(str, row['pids']))}")
+    for row in payload["engines"]:
+        port = row["port"] if row["port"] else "default"
+        unit = row["unit"] or "unknown unit"
+        print(f"engine: pid {row['pid']} port {port} children {row['children']} "
+              f"[{unit}]")
+    for item in payload["warnings"]:
+        print(f"warning: {item}")
+    if payload["blocking"]:
         print("problems:")
         for item in payload["problems"]:
             print(f"  - {item}")
@@ -1019,10 +1092,13 @@ def cmd_doctor(as_json: bool) -> int:
 
 def cmd_stats(days: int = 7, as_json: bool = False) -> int:
     if not LOG.exists():
+        extra = stats_extra([])
         if as_json:
-            print(json.dumps({"days": days, "servers": [], "total": 0}))
+            print(json.dumps({"days": days, "servers": [], "total": 0, **extra}, indent=2))
         else:
             print("oc-mcp: no log yet")
+            print(f"tokens now: kept {extra['kept_tokens']} (visible) · "
+                  f"saved {extra['saved_tokens']} (hidden)")
         return 0
     cutoff = time.time() - max(1, days) * 86400
     counts: dict[str, dict[str, int]] = {}
@@ -1045,31 +1121,39 @@ def cmd_stats(days: int = 7, as_json: bool = False) -> int:
         key=lambda row: (-row[0], -row[1], row[2]),
     )
     total = sum(row[0] for row in rows)
+    extra = stats_extra(log_events(days))
     if as_json:
         print(json.dumps({
             "days": days,
             "servers": [{"server": n, "on": s, "off": h} for s, h, n in rows],
             "total": total,
+            **extra,
         }, indent=2))
         return 0
     if not rows:
         print(f"oc-mcp: no activations in the last {days} d")
-        return 0
-    print(f"{'server':16s} {'on':>4} {'off':>4}")
-    for show, hide, name in rows:
-        print(f"{name:16s} {show:>4} {hide:>4}")
-    print(f"\ncelkem {total} aktivací / {days} d")
+    else:
+        print(f"{'server':16s} {'on':>4} {'off':>4}")
+        for show, hide, name in rows:
+            print(f"{name:16s} {show:>4} {hide:>4}")
+        print(f"\ncelkem {total} aktivací / {days} d")
+    print(f"tokens now: kept {extra['kept_tokens']} (visible) · "
+          f"saved {extra['saved_tokens']} (hidden)")
+    print(f"process-hours saved: {extra['process_hours_saved']:.2f} h")
+    false_line = f"false activations: {extra['false_activations']} (reap within 60 s of show)"
+    if extra["false_by"]:
+        false_line += " · " + ", ".join(f"{k} {v}" for k, v in sorted(extra["false_by"].items()))
+    print(false_line)
     return 0
 
 
 def cmd_reap(skip: bool, quiet: bool) -> int:
+    idle = setting_int("idle_minutes")
+    now = int(time.time())
+    reclaimed: list[str] = []
+    idle_hits: list[str] = []
     with state_lock():
         tx = Tx()
-        if not tx.expiry:
-            if not quiet:
-                print("nothing to reap")
-            return 0
-        now = int(time.time())
         expired = [n for n, ts in tx.expiry.items() if ts <= now and n in tx.table]
         gone = [n for n in tx.expiry if n not in tx.table]
         for name in expired:
@@ -1077,14 +1161,32 @@ def cmd_reap(skip: bool, quiet: bool) -> int:
                 continue  # always-on servers are never reaped
             if not is_denied(tx.rules, name):
                 tx.hide([name], stop=stop_when_hidden())
+                reclaimed.append(name)
+        if idle > 0:
+            window = idle * 60
+            for name in sorted(tx.table):
+                if policy(name) == "core" or is_denied(tx.rules, name):
+                    continue
+                last = last_use(name)
+                if last is None or now - last <= window:
+                    continue
+                tx.hide([name], stop=stop_when_hidden())
+                tx.set_expiry({name: None})
+                idle_hits.append(name)
+                reclaimed.append(name)
         if expired or gone:
             tx.set_expiry({n: None for n in expired + gone})
         changed = sorted(set(tx.notes))
         reload_needed = tx.commit()
+    for name in reclaimed:
+        log(f"reap {name}")
+    for name in idle_hits:
+        log(f"idle {name} minutes={idle}")
     if not quiet:
         print("\n".join(changed) if changed else "nothing to reap")
     if reload_needed:
         reload_engine(skip)
+    reconcile(quiet=True)
     return 0
 
 
@@ -1138,6 +1240,628 @@ def parse_ttl(value: str) -> int:
     if seconds < 30:
         fail("TTL must be at least 30s")
     return seconds
+
+
+# ---------------------------------------------------------------- processes + reconcile
+
+KILL_GRACE = 3.0           # SIGTERM -> SIGKILL window (spec: 3 s)
+KILL_POLL = 0.05
+
+
+def proc_info(pid: int) -> dict | None:
+    """One /proc read: argv, state, ppid, pgid, RSS. None = gone or unreadable."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    close = raw.rfind(")")
+    if close < 0:
+        return None
+    fields = raw[close + 2:].split()
+    if len(fields) < 4:
+        return None
+    try:
+        argv = [part.decode("utf-8", "replace")
+                for part in Path(f"/proc/{pid}/cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+                if part]
+    except OSError:
+        argv = []
+    rss = 0
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                rss = int(line.split()[1])
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        return {"pid": pid, "argv": argv, "state": fields[0], "ppid": int(fields[1]),
+                "pgid": int(fields[2]), "rss_kb": rss}
+    except ValueError:
+        return None
+
+
+def proc_table() -> dict[int, dict]:
+    table: dict[int, dict] = {}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return table
+    for entry in entries:
+        if entry.isdigit():
+            info = proc_info(int(entry))
+            if info is not None:
+                table[int(entry)] = info
+    return table
+
+
+def proc_ancestors(table: dict[int, dict]) -> set[int]:
+    """Ourselves and every parent — never a kill target."""
+    seen: set[int] = set()
+    pid = os.getpid()
+    while pid and pid not in seen:
+        seen.add(pid)
+        info = table.get(pid)
+        if info is None:
+            break
+        pid = info["ppid"]
+    return seen
+
+
+def command_args(spec: dict) -> list[str]:
+    cmd = spec.get("command") if isinstance(spec, dict) else None
+    if isinstance(cmd, str):
+        cmd = [cmd]
+    if not isinstance(cmd, list) or not cmd:
+        return []
+    return [str(part) for part in cmd]
+
+
+def matches_command(argv: list[str], cmd: list[str]) -> bool:
+    """Exact basename of argv[0] + the configured args as an argv prefix."""
+    if not argv or not cmd:
+        return False
+    if os.path.basename(argv[0]) != os.path.basename(cmd[0]) and argv[0] != cmd[0]:
+        return False
+    return argv[1:len(cmd)] == cmd[1:]
+
+
+def server_processes(table: dict[int, dict], spec: dict, skip: set[int]) -> list[int]:
+    """Pids of one server: every argv match plus its descendants (never ours)."""
+    cmd = command_args(spec)
+    if not cmd:
+        return []
+    roots = [pid for pid, info in table.items()
+             if pid not in skip and info["state"] != "Z"
+             and matches_command(info["argv"], cmd)]
+    if not roots:
+        return []
+    children: dict[int, list[int]] = {}
+    for pid, info in table.items():
+        children.setdefault(info["ppid"], []).append(pid)
+    found = list(roots)
+    stack = list(roots)
+    while stack:
+        for child in children.get(stack.pop(), []):
+            if child in skip or child in found:
+                continue
+            info = table.get(child)
+            if info is not None and info["state"] == "Z":
+                continue
+            found.append(child)
+            stack.append(child)
+    out = []
+    for pid in sorted(found):
+        argv = table[pid]["argv"]
+        if argv and os.path.basename(argv[0]) == "opencode":
+            continue  # never the engine itself
+        out.append(pid)
+    return out
+
+
+def should_be_stopped(name: str, spec: dict, rules: list, expiry: dict,
+                      now: int | None = None) -> bool:
+    """Intent says stopped: the CLI wrote `disabled: true` (off/auto/reap).
+
+    A bare deny rule is not enough — `off --keep-running` writes only the rule and
+    must not turn into a kill. `disabled` is the one honest stop signal we own.
+    """
+    if policy(name) == "core":
+        return False
+    now = int(time.time()) if now is None else now
+    until = expiry.get(name)
+    if until is not None and until > now:
+        return False  # an active TTL means "on" wins over a stale rule
+    return isinstance(spec, dict) and spec.get("disabled") is True
+
+
+def _alive(pid: int) -> bool:
+    info = proc_info(pid)
+    return info is not None and info["state"] != "Z"
+
+
+def kill_tree(pids: list[int], dry_run: bool = False,
+              grace: float = KILL_GRACE) -> list[dict]:
+    """SIGTERM the group (or the pid), wait up to `grace` s, then SIGKILL survivors."""
+    rows: list[dict] = []
+    own_pid = os.getpid()
+    own_group = os.getpgrp()
+    for pid in pids:
+        info = proc_info(pid)
+        if info is None or info["state"] == "Z" or pid in (0, 1, own_pid):
+            continue
+        argv = info["argv"]
+        if argv and os.path.basename(argv[0]) == "opencode":
+            continue
+        pgid = info["pgid"]
+        group = pgid == pid and pgid > 1 and pgid != own_group
+        row = {"pid": pid, "pgid": pgid, "group": group}
+        rows.append(row)
+        if dry_run:
+            continue
+        try:
+            if group:
+                os.killpg(pgid, signal.SIGTERM)
+            else:
+                os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    if dry_run or not rows:
+        return rows
+    deadline = time.monotonic() + max(0.0, grace)
+    while time.monotonic() < deadline:
+        if not any(_alive(row["pid"]) for row in rows):
+            break
+        time.sleep(KILL_POLL)
+    for row in rows:
+        if not _alive(row["pid"]):
+            row["signal"] = "TERM"
+            continue
+        try:
+            if row["group"]:
+                os.killpg(row["pgid"], signal.SIGKILL)
+            else:
+                os.kill(row["pid"], signal.SIGKILL)
+            row["signal"] = "KILL"
+        except OSError:
+            row["signal"] = "gone"
+    return rows
+
+
+def reconcile(dry_run: bool = False, quiet: bool = False,
+              as_json: bool = False) -> int:
+    """Enforce intent on reality: kill the process tree of every server that
+    should be stopped. Never touches a command line that does not match the
+    server's configured command, never the engine, never ourselves."""
+    live, err = try_load(CONFIG)
+    payload: dict = {"dry_run": dry_run, "killed": [], "skipped": [], "config_error": err}
+    if err:
+        if as_json:
+            print(json.dumps(payload, indent=2))
+        elif not quiet:
+            print(f"oc-mcp: reconcile skipped ({CONFIG}: {err})", file=sys.stderr)
+        return 0
+    table = servers(live)
+    rules = (live or {}).get("permissions") or []
+    expiry = read_expiry()
+    procs = proc_table()
+    skip = proc_ancestors(procs)
+    now = int(time.time())
+    for name in sorted(table):
+        spec = table.get(name) or {}
+        if not should_be_stopped(name, spec, rules, expiry, now):
+            continue
+        pids = server_processes(procs, spec, skip)
+        if not pids:
+            continue
+        rows = kill_tree(pids, dry_run=dry_run)
+        if not rows:
+            continue
+        for row in rows:
+            payload["killed"].append({"server": name, **row})
+            if not dry_run:
+                log(f"kill {name} pid={row['pid']} signal={row.get('signal', '?')}")
+    payload["killed_count"] = len(payload["killed"])
+    if as_json:
+        print(json.dumps(payload, indent=2))
+        return 0
+    if not quiet:
+        verb = "would kill" if dry_run else "killed"
+        for row in payload["killed"]:
+            scope = f" group={row['pgid']}" if row["group"] else f" pgid={row['pgid']}"
+            print(f"{verb} {row['server']} pid={row['pid']}{scope}"
+                  + (f" via {row['signal']}" if row.get("signal") else ""))
+        if not payload["killed"]:
+            print("reconcile: nothing to kill")
+    return 0
+
+
+# ---------------------------------------------------------------- engines / doctor data
+
+
+def unit_dirs() -> list[Path]:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    bases = [Path(xdg) / "systemd/user" if xdg else HOME / ".config/systemd/user",
+             HOME / ".config/systemd/user",
+             Path("/etc/systemd/system"),
+             Path("/usr/lib/systemd/system"),
+             Path("/lib/systemd/system")]
+    out: list[Path] = []
+    seen: set[str] = set()
+    for base in bases:
+        key = str(base)
+        if key in seen:
+            continue
+        seen.add(key)
+        if base.is_dir():
+            out.append(base)
+    return out
+
+
+def unit_from_cgroup(pid: int) -> str | None:
+    try:
+        text = Path(f"/proc/{pid}/cgroup").read_text()
+    except OSError:
+        return None
+    for line in text.splitlines():
+        for part in line.split("/"):
+            part = part.strip()
+            if part.endswith(".service"):
+                return part
+    return None
+
+
+def unit_for_engine(pid: int, port: int | None) -> str | None:
+    """Which unit starts this engine: cgroup first, then a port grep (read-only)."""
+    unit = unit_from_cgroup(pid)
+    if unit:
+        return unit
+    if port is None:
+        return None
+    needle = re.compile(rf"--port[= ]{port}(?!\d)")
+    for base in unit_dirs():
+        try:
+            items = sorted(base.glob("*.service"))
+        except OSError:
+            continue
+        for item in items:
+            try:
+                if item.stat().st_size > 512 * 1024:
+                    continue
+                text = item.read_text(errors="replace")
+            except OSError:
+                continue
+            if "opencode" in text and needle.search(text):
+                return item.name
+    return None
+
+
+def engine_port(argv: list[str]) -> int | None:
+    for index, arg in enumerate(argv):
+        value = ""
+        if arg == "--port" and index + 1 < len(argv):
+            value = argv[index + 1]
+        elif arg.startswith("--port="):
+            value = arg.split("=", 1)[1]
+        match = re.search(r"\d{2,5}", value or "")
+        if match:
+            return int(match.group())
+    return None
+
+
+def engine_rows(procs: dict[int, dict] | None = None) -> list[dict]:
+    """Every `opencode serve` process: pid, port, unit, descendants, MCP children."""
+    procs = procs if procs is not None else proc_table()
+    live, _err = try_load(CONFIG)
+    cmds = {name: command_args(spec) for name, spec in servers(live).items()}
+    cmds = {name: cmd for name, cmd in cmds.items() if cmd}
+    children: dict[int, list[int]] = {}
+    for pid, info in procs.items():
+        children.setdefault(info["ppid"], []).append(pid)
+
+    def descendants(pid: int) -> list[int]:
+        found: list[int] = []
+        stack = [pid]
+        while stack:
+            for child in children.get(stack.pop(), []):
+                if child in found:
+                    continue
+                found.append(child)
+                stack.append(child)
+        return found
+
+    rows: list[dict] = []
+    for pid, info in sorted(procs.items()):
+        argv = info["argv"]
+        if not argv or os.path.basename(argv[0]) != "opencode" or "serve" not in argv:
+            continue
+        port = engine_port(argv)
+        kids = descendants(pid)
+        alive = sorted({
+            name for name, cmd in cmds.items()
+            if any(matches_command(procs[k]["argv"], cmd) for k in kids if k in procs)
+        })
+        rows.append({
+            "pid": pid,
+            "port": port,
+            "ppid": info["ppid"],
+            "unit": unit_for_engine(pid, port),
+            "children": len(kids),
+            "servers": alive,
+            "rss_mb": round(info["rss_kb"] / 1024, 1),
+        })
+    rows.sort(key=lambda row: (row["port"] or 0, row["pid"]))
+    return rows
+
+
+def zombie_rows(procs: dict[int, dict] | None = None) -> list[dict]:
+    """Servers whose intent is `stopped` but whose processes are still alive."""
+    live, _err = try_load(CONFIG)
+    rules = (live or {}).get("permissions") or []
+    table = servers(live)
+    expiry = read_expiry()
+    procs = procs if procs is not None else proc_table()
+    skip = proc_ancestors(procs)
+    now = int(time.time())
+    rows: list[dict] = []
+    for name in sorted(table):
+        spec = table[name] or {}
+        if not should_be_stopped(name, spec, rules, expiry, now):
+            continue
+        pids = server_processes(procs, spec, skip)
+        if pids:
+            rows.append({"server": name, "pids": pids})
+    return rows
+
+
+def engine_warnings(engines: list[dict]) -> list[str]:
+    """`engines > 1` is report-only: name the unit, never touch it."""
+    if len(engines) <= 1:
+        return []
+    ports = ", ".join(f"pid {row['pid']} port {row['port'] or 'default'}" for row in engines)
+    # the oldest engine is the primary one; everything newer is "extra"
+    primary = min(engines, key=lambda row: row["pid"])
+    extra = [row for row in engines if row is not primary]
+    detail = ", ".join(f"pid {row['pid']} port {row['port'] or 'default'}" for row in extra)
+    unit = next((row["unit"] for row in extra if row["unit"]), None)
+    message = (f"{len(engines)} opencode serve engines running ({ports}); "
+               f"extra engine: {detail}")
+    message += (f" — started by {unit}; detect and report only" if unit
+                else " — startup unit unknown; detect and report only")
+    return [message]
+
+
+# ---------------------------------------------------------------- ps / trace / stats
+
+
+def activator_log() -> Path:
+    return Path(os.environ.get("MCP_ACTIVATOR_LOG") or "/tmp/oc-mcp-activator.log")
+
+
+def plugin_lines(name: str | None = None, limit: int = 20) -> list[str]:
+    try:
+        lines = activator_log().read_text(errors="replace").splitlines()
+    except OSError:
+        return []
+    picked: list[str] = []
+    for line in reversed(lines):
+        if name is not None and f"pick={name}" not in line:
+            continue
+        picked.append(line)
+        if len(picked) >= limit:
+            break
+    picked.reverse()
+    return picked
+
+
+def last_source(name: str) -> str:
+    """Where the server last changed state: CLI log first, plugin log second."""
+    try:
+        lines = LOG.read_text(errors="replace").splitlines()[-400:]
+    except OSError:
+        lines = []
+    pattern = re.compile(rf"\b(show|hide) {re.escape(name)}\b")
+    for line in reversed(lines):
+        match = pattern.search(line)
+        if match:
+            stamp = line.split(" ", 1)[0]
+            return f"cli:{match.group(1)} {stamp}"
+    for line in reversed(plugin_lines(name, limit=1)):
+        if "action=activate" in line:
+            return f"plugin:activate {line.split(' ', 1)[0]}"
+    return "-"
+
+
+def ps_rows(procs: dict[int, dict] | None = None) -> list[dict]:
+    live, err = try_load(CONFIG)
+    if err and err != "missing":
+        fail(f"invalid JSON in {CONFIG}: {err}", 4)
+    rules = (live or {}).get("permissions") or []
+    table = servers(live)
+    expiry = read_expiry()
+    procs = procs if procs is not None else proc_table()
+    skip = proc_ancestors(procs)
+    now = int(time.time())
+    rows: list[dict] = []
+    for name in sorted(table):
+        pids = server_processes(procs, table[name] or {}, skip)
+        visible = not is_denied(rules, name)
+        if visible and pids:
+            state = "running"
+        elif visible:
+            state = "stopped"
+        elif pids:
+            state = "zombie"
+        else:
+            state = "hidden"
+        rss = sum(procs[pid]["rss_kb"] for pid in pids if pid in procs) / 1024
+        until = expiry.get(name)
+        rows.append({
+            "server": name,
+            "policy": policy(name),
+            "state": state,
+            "pids": pids,
+            "ram_mb": round(rss, 1),
+            "ttl_remaining": (until - now) if until else None,
+            "source": last_source(name),
+        })
+    return rows
+
+
+def cmd_ps(as_json: bool) -> int:
+    rows = ps_rows()
+    if as_json:
+        print(json.dumps({"servers": rows, "total": len(rows)}, indent=2))
+        return 0
+    if not rows:
+        print("no servers in the config")
+        return 0
+    print(f"{'server':16s} {'state':8s} {'ram MB':>7s} {'ttl':>7s}  source")
+    for row in rows:
+        ttl = "-" if row["ttl_remaining"] is None else f"{row['ttl_remaining']}s"
+        ram = f"{row['ram_mb']:.1f}" if row["ram_mb"] else "0.0"
+        print(f"{row['server']:16s} {row['state']:8s} {ram:>7s} {ttl:>7s}  {row['source']}")
+    zombies = [row["server"] for row in rows if row["state"] == "zombie"]
+    if zombies:
+        print(f"\nzombie (intent=off, still running): {', '.join(zombies)}")
+        print("enforce: oc-mcp reconcile")
+    return 0
+
+
+def cmd_trace(name: str, as_json: bool) -> int:
+    live, err = try_load(CONFIG)
+    if err:
+        fail(f"invalid JSON in {CONFIG}: {err}", 4)
+    table = servers(live)
+    if name not in table:
+        fail(f"unknown server '{name}' (have: {', '.join(sorted(table))})")
+    cli: list[str] = []
+    if LOG.exists():
+        try:
+            needle = re.compile(rf"(?<![\w-]){re.escape(name)}(?![\w-])")
+            cli = [line for line in LOG.read_text(errors="replace").splitlines()
+                   if needle.search(line)][-20:]
+        except OSError:
+            cli = []
+    plug = plugin_lines(name, limit=20)
+    payload = {
+        "server": name,
+        "settings": str(SETTINGS),
+        "settings_source": SETTINGS_SOURCE,
+        "state": next((row["state"] for row in ps_rows() if row["server"] == name), "?"),
+        "cli_log": cli,
+        "plugin_log": plug,
+    }
+    if as_json:
+        print(json.dumps(payload, indent=2))
+        return 0
+    print(f"trace {name} · state {payload['state']} · settings {SETTINGS} [{SETTINGS_SOURCE}]")
+    print(f"cli log ({LOG}):")
+    for line in cli or ["  (none)"]:
+        print(f"  {line}")
+    print(f"plugin log ({activator_log()}):")
+    for line in plug or ["  (none)"]:
+        print(f"  {line}")
+    return 0
+
+
+LOG_VERBS = ("show", "hide", "stop", "reap", "idle", "kill")
+
+
+def log_events(days: int = 7) -> list[tuple[float, str, str]]:
+    cutoff = time.time() - max(1, days) * 86400
+    try:
+        lines = LOG.read_text(errors="replace").splitlines()
+    except OSError:
+        return []
+    events: list[tuple[float, str, str]] = []
+    for line in lines:
+        stamp, _, body = line.partition(" ")
+        try:
+            ts = datetime.fromisoformat(stamp).timestamp()
+        except ValueError:
+            continue
+        if ts < cutoff:
+            continue
+        for verb, name in re.findall(
+                r"\b(" + "|".join(LOG_VERBS) + r") ([a-z0-9][a-z0-9-]*)", body):
+            events.append((ts, verb, name))
+    events.sort(key=lambda row: row[0])
+    return events
+
+
+def stats_extra(events: list[tuple[float, str, str]]) -> dict:
+    """Token budget, process-hours avoided and false activations from the log alone."""
+    live, _err = try_load(CONFIG)
+    rules = (live or {}).get("permissions") or []
+    table = servers(live)
+    kept = saved = 0
+    active: list[str] = []
+    hidden: list[str] = []
+    for name in sorted(table):
+        tokens = int(tool_counts().get(name, 0) or 0)
+        if is_denied(rules, name):
+            hidden.append(name)
+            saved += tokens
+        else:
+            active.append(name)
+            kept += tokens
+    opened: dict[str, float] = {}
+    hours = 0.0
+    now = time.time()
+    for ts, verb, name in events:
+        if verb in ("hide", "stop", "reap", "idle"):
+            opened.setdefault(name, ts)
+        elif verb == "show":
+            start = opened.pop(name, None)
+            if start is not None and ts > start:
+                hours += (ts - start) / 3600
+    for name, start in opened.items():
+        if is_denied(rules, name) and now > start:
+            hours += (now - start) / 3600
+    shows: dict[str, list[float]] = {}
+    for ts, verb, name in events:
+        if verb == "show":
+            shows.setdefault(name, []).append(ts)
+    false_by: dict[str, int] = {}
+    for ts, verb, name in events:
+        if verb != "reap":
+            continue
+        if any(0 <= ts - shown <= 60 for shown in shows.get(name, [])):
+            false_by[name] = false_by.get(name, 0) + 1
+    return {
+        "kept_tokens": kept,
+        "saved_tokens": saved,
+        "kept_servers": active,
+        "saved_servers": hidden,
+        "process_hours_saved": round(hours, 3),
+        "false_activations": sum(false_by.values()),
+        "false_by": false_by,
+    }
+
+
+def last_use(name: str) -> float | None:
+    """Newest evidence that a server was actually used (CLI log, then plugin log)."""
+    seen: list[float] = []
+    try:
+        for line in LOG.read_text(errors="replace").splitlines()[-400:]:
+            if re.search(rf"\bshow {re.escape(name)}\b", line):
+                stamp = line.split(" ", 1)[0]
+                try:
+                    seen.append(datetime.fromisoformat(stamp).timestamp())
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    for line in plugin_lines(name, limit=200):
+        if "action=activate" not in line:
+            continue
+        try:
+            stamp = line.split(" ", 1)[0].replace("Z", "+00:00")
+            seen.append(datetime.fromisoformat(stamp).timestamp())
+        except ValueError:
+            continue
+    return max(seen) if seen else None
 
 
 # ---------------------------------------------------------------- cli
@@ -1197,6 +1921,8 @@ def build_parser() -> tuple[Parser, dict[str, argparse.ArgumentParser]]:
     sp.add_argument("--always", default="", metavar="a,b",
                     help="servers that stay visible and running")
     sp.add_argument("--force", action="store_true")
+    sp.add_argument("--project", action="store_true",
+                    help="write ./.oc-mcp.json for this project instead of the user file")
     sp.add_argument("--stop", action="store_true",
                     help="also stop the process (frees RAM, cold start 3-15 s)")
     sp.add_argument("--keep-running", action="store_true",
@@ -1215,6 +1941,15 @@ def build_parser() -> tuple[Parser, dict[str, argparse.ArgumentParser]]:
     sp.add_argument("--top", type=int, default=3, metavar="N")
     sp.add_argument("--json", action="store_true")
     sp = sub("doctor", "consistency check")
+    sp.add_argument("--json", action="store_true")
+    sp = sub("reconcile", "kill processes of servers that should be stopped")
+    sp.add_argument("--dry-run", action="store_true", dest="dry_run",
+                    help="report what would be killed, signal nothing")
+    sp.add_argument("--json", action="store_true")
+    sp = sub("ps", "runtime table: state, RAM, TTL, last activation source")
+    sp.add_argument("--json", action="store_true")
+    sp = sub("trace", "last activation lines for one server (read-only)")
+    sp.add_argument("name", metavar="name")
     sp.add_argument("--json", action="store_true")
     sp = sub("stats", "activation counts from the log")
     sp.add_argument("--days", type=int, default=7, metavar="N")
@@ -1249,9 +1984,12 @@ def apply_globals(args: argparse.Namespace) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global SETTINGS, SETTINGS_SOURCE
     parser, subparsers = build_parser()
     args = parser.parse_args(argv)
     apply_globals(args)
+    if "OC_MCP_SETTINGS" not in os.environ:
+        SETTINGS, SETTINGS_SOURCE = resolve_settings_path()
     quiet = bool(getattr(args, "quiet", False))
     skip = bool(getattr(args, "no_reload", False))
     cmd = getattr(args, "command", None)
@@ -1276,7 +2014,7 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "status":
         return cmd_status(args.json)
     if cmd == "init":
-        return cmd_init(args.always, bool(args.force))
+        return cmd_init(args.always, bool(args.force), bool(getattr(args, "project", False)))
     if cmd == "on":
         ttl = parse_ttl(args.ttl) if args.ttl else DEFAULT_TTL
         return cmd_on(list(args.names), ttl, bool(args.keep), skip, quiet)
@@ -1295,6 +2033,12 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_suggest(list(args.text), args.top, args.json)
     if cmd == "doctor":
         return cmd_doctor(args.json)
+    if cmd == "reconcile":
+        return reconcile(dry_run=bool(args.dry_run), quiet=quiet, as_json=bool(args.json))
+    if cmd == "ps":
+        return cmd_ps(bool(args.json))
+    if cmd == "trace":
+        return cmd_trace(args.name, bool(args.json))
     if cmd == "stats":
         days = args.days_positional if args.days_positional is not None else args.days
         return cmd_stats(days=max(1, days), as_json=args.json)

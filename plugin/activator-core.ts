@@ -1,182 +1,242 @@
 /**
- * Pure decision core for the MCP activator plugin (no I/O, no timers, no child processes).
+ * Pure decision core for the oc-mcp activator plugin.
  *
- * The plugin supplies the two facts that require I/O:
- *   - `active`  : server names whose tools are currently visible (read from opencode.json)
- *   - `pick`    : the top row of `oc-mcp suggest --json --top 1` (single intent source)
- * Everything else — thresholds, core policy, session de-duplication, the system line —
- * lives here so it can be unit-tested without touching a config or spawning a process.
+ * No filesystem, no processes, no clock: everything that touches the world lives
+ * in mcp-activator.ts. That keeps the activation rules testable in one place.
  *
- * The inert default export exists only so that a loader which scans every `*.ts` file in
- * a plugin directory still gets a valid plugin object instead of a module without a default.
+ * Policy data (server names, intent keywords, negative keywords) never lives here.
+ * `DEFAULT_NEGATIVE_KEYWORDS` is only the fallback used when the intent map does
+ * not ship a `negative_keywords` list.
  */
 
-export type ActivationMode = "auto" | "hint" | "off"
-export type ActivationAction = "activate" | "hint" | "skip"
+export const CORE_SERVERS: readonly string[] = [];
 
-/** Always active, never worth activating: they are what the session already runs on. */
-/** Fallback when no user policy file exists. The real list comes from settings "always". */
-export const CORE_SERVERS: readonly string[] = []
+export const SCORE_FLOOR = 3;
+export const DEFAULT_SCORE_FLOOR = SCORE_FLOOR;
+export const DEFAULT_COOLDOWN_MINUTES = 10;
+export const MAX_SESSION_ARMED = 2;
+export const DEFAULT_TTL_MINUTES = 2;
+export const MAX_PROMPT_CHARS = 4000;
 
-/** A keyword hit is +1, so 2 means at least two independent signals. */
-export const SCORE_FLOOR = 2
+/** Words that turn a server mention into a question/status/disable request. */
+export const DEFAULT_NEGATIVE_KEYWORDS: readonly string[] = [
+  "kolik",
+  "jeste",
+  "still",
+  "again",
+  "why",
+  "proc",
+  "vypni",
+  "vypnout",
+  "vypnuty",
+  "stop",
+  "status",
+  "stav",
+  "zastav",
+  "deaktiv",
+];
 
-export const DEFAULT_TTL_MINUTES = 2
+export type ActivationMode = "auto" | "hint" | "off";
 
 export interface ScorePick {
-  server: string
-  score: number
+  server: string;
+  score: number;
 }
 
-export interface DecideInput {
-  /** Last user message text. */
-  text: string
-  /** Visible servers; `null`/missing = state unknown -> abstain. */
-  active?: readonly string[] | null
-  /** Resolved mode (env + off-file). Unknown values fall back to `auto`. */
-  mode?: string | null
-  /** Top suggestion from `oc-mcp suggest --json --top 1`. */
-  pick?: ScorePick | null
-  /** User policy: servers that always stay available (never activated/hidden). */
-  always?: readonly string[]
-  /** Servers already activated in this session. */
-  used?: readonly string[]
-  ttlMinutes?: number
+export interface ActivationInput {
+  text: string;
+  mode: string;
+  server: string | null;
+  score: number;
+  used: readonly string[];
+  core?: readonly string[];
+  active?: readonly string[] | null;
+  stopped?: readonly string[];
+  /** Minimum score that may arm a server. Comes from settings `score_floor`. */
+  scoreFloor?: number;
+  /** Servers currently inside their cooldown window. */
+  cooldown?: readonly string[];
+  /** Negative keyword list (data-driven, from the intent map). */
+  negative?: readonly string[];
+  /** Max servers armed per session by the plugin. */
+  cap?: number;
 }
+
+export type ActivationAction = "activate" | "skip" | "hint";
 
 export interface ActivationDecision {
-  action: ActivationAction
-  server: string | null
-  score: number
-  /** System line to push when `action` is `activate` or `hint`; null on skip. */
-  line: string | null
-  reason: string
+  action: ActivationAction;
+  server: string | null;
+  line: string;
+  reason: string;
 }
 
-/** Harness-injected blobs are not task descriptions. */
-const HARNESS_PREFIX =
-  /^(Instructions from:|<attachments>|<background-result|<system-update>|<conversation-checkpoint>|<dcp-|\[mcp-activator\]|You are a subagent spawned|You are one worker in an orchestrated run)/
-
-/** Subagent briefs and checkpoint dumps can carry the marker mid-text, not only at char 0. */
-const HARNESS_ANYWHERE =
-  /<system-update>|<\/system-update>|<background-result|<\/background-result>|<conversation-checkpoint>|<dcp-[a-z-]*|<attachments>/
-
-/** A real typed prompt is short; worker briefs and transcripts are not. */
-export const MAX_PROMPT_CHARS = 1_500
-
-export function normalizeMode(value: unknown): ActivationMode {
-  const raw = String(value ?? "").trim().toLowerCase()
-  return raw === "off" || raw === "hint" ? raw : "auto"
+export function foldAscii(value: string): string {
+  return String(value ?? "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
 }
 
-/** Remove harness blocks so leftovers cannot score a keyword hit. */
+export function normalizeMode(value: unknown): string {
+  return String(value ?? "")
+    .trim()
+    .toLowerCase();
+}
+
 export function sanitizeText(text: string): string {
-  return String(text || "")
-    .replace(/<system-update>[\s\S]*?<\/system-update>/gi, " ")
-    .replace(/<background-result[\s\S]*?<\/background-result>/gi, " ")
-    .replace(/<conversation-checkpoint>[\s\S]*?<\/conversation-checkpoint>/gi, " ")
-    .replace(/<dcp-[a-z-]+[^>]*>/gi, " ")
-    .replace(/^\s*@\d+@\s*(\[[a-z]+\])?\s*$/gm, " ")
+  return String(text ?? "").slice(0, MAX_PROMPT_CHARS);
 }
 
+/** Prompts pasted from the harness (templates, transcripts) must never arm anything. */
 export function isHarnessText(text: string): boolean {
-  const raw = String(text || "").trim()
-  if (!raw) return true
-  if (HARNESS_PREFIX.test(raw)) return true
-  if (raw.length > MAX_PROMPT_CHARS) return true
-  return HARNESS_ANYWHERE.test(raw) && sanitizeText(raw).trim().length < 24
+  const t = String(text ?? "");
+  if (!t.trim()) return true;
+  if (
+    /<\/?[a-z][a-z0-9_-]*(?:\s[^<>]*)?>/i.test(t) &&
+    /<\/(?:system|user|assistant|tools?|result)>/i.test(t)
+  ) {
+    return true;
+  }
+  if (/^\s*(?:#{1,6}\s*)?(?:REPORT|DIFF|PATCH|SPEC|GOAL)\b/m.test(t) && t.split("\n").length > 20) {
+    return true;
+  }
+  return false;
+}
+
+export function wordPresent(haystackFolded: string, needle: string): boolean {
+  const n = foldAscii(needle).trim();
+  if (!n) return false;
+  const idx = haystackFolded.indexOf(n);
+  if (idx < 0) return false;
+  if (idx === 0) return true;
+  return !/[a-z0-9]/.test(haystackFolded.charAt(idx - 1));
+}
+
+export function mentionsServer(text: string, server: string): boolean {
+  if (!server) return false;
+  return wordPresent(foldAscii(text), server);
+}
+
+/**
+ * A message that names a server and carries a negative keyword is never armed,
+ * however high the score is.
+ */
+export function isNegative(
+  text: string,
+  server: string,
+  keywords: readonly string[] = DEFAULT_NEGATIVE_KEYWORDS,
+): boolean {
+  if (!server) return false;
+  if (!mentionsServer(text, server)) return false;
+  const folded = foldAscii(text);
+  return keywords.some((word) => wordPresent(folded, word));
+}
+
+/** Backwards-compatible alias: the old meta guard is now the data-driven one. */
+export function isMetaQuestion(
+  text: string,
+  server: string,
+  keywords: readonly string[] = DEFAULT_NEGATIVE_KEYWORDS,
+): boolean {
+  return isNegative(text, server, keywords);
+}
+
+export function cooldownActive(
+  server: string,
+  cooldown: Readonly<Record<string, number>>,
+  nowSeconds: number,
+  minutes: number,
+): boolean {
+  if (!server) return false;
+  if (!Number.isFinite(minutes) || minutes <= 0) return false;
+  const stamp = cooldown[server];
+  if (!Number.isFinite(stamp) || stamp <= 0) return false;
+  const seconds = stamp > 1e11 ? stamp / 1000 : stamp;
+  if (seconds > nowSeconds) {
+    // Stamped in the future (clock jump): treat as active, it expires on its own.
+    return true;
+  }
+  return nowSeconds - seconds < minutes * 60;
+}
+
+export function normalizeScoreFloor(value: unknown): number {
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n) || n < 0) return DEFAULT_SCORE_FLOOR;
+  return n;
+}
+
+export function normalizeCap(value: unknown): number {
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n) || n < 1) return MAX_SESSION_ARMED;
+  return Math.floor(n);
 }
 
 export function systemLine(server: string, ttlMinutes: number = DEFAULT_TTL_MINUTES): string {
-  return `[mcp-activator] ${server} aktivni (${ttlMinutes}m).`
+  return `[mcp-activator] ${server} aktivni (${ttlMinutes}m).`;
 }
 
-function skip(reason: string, score = 0): ActivationDecision {
-  return { action: "skip", server: null, score, line: null, reason }
+export function capHintLine(server: string, cap: number = MAX_SESSION_ARMED): string {
+  return `[mcp-activator] ${server} zustava skryty (strop ${cap} servery/session) — rucne: oc-mcp on ${server}`;
 }
 
-/** Decide what one prompt should do. Never throws. */
+export function decideActivation(input: ActivationInput): ActivationDecision {
+  const text = String(input.text ?? "");
+  const server = input.server ?? null;
+  const score = Number.isFinite(input.score) ? input.score : 0;
+  const used = input.used ?? [];
+  const core = input.core ?? CORE_SERVERS;
+  const floor = normalizeScoreFloor(input.scoreFloor);
+  const cap = normalizeCap(input.cap);
+  const current = normalizeMode(input.mode);
+  const keywords =
+    input.negative && input.negative.length > 0 ? input.negative : DEFAULT_NEGATIVE_KEYWORDS;
 
-/** A short question ABOUT a server ("proc bezi scrapling") must not arm it. */
-const CONTROL_QUESTION =
-  /\b(proc|bezi|running|vypni|vypnout|stop|zastav|zapni|zapnout|aktiv|deaktiv|status|stav|uka|show|co je|co dela|what)\b/
-
-function foldAscii(value: string): string {
-  return String(value || "")
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-}
-
-export function isMetaQuestion(text: string, server: string): boolean {
-  const t = foldAscii(text)
-  if (t.length > 160) return false
-  if (!t.includes(foldAscii(server))) return false
-  return CONTROL_QUESTION.test(t)
-}
-
-export function decideActivation(input: DecideInput): ActivationDecision {
-  try {
-    const mode = normalizeMode(input?.mode)
-    if (mode === "off") return skip("mode-off")
-
-    const text = String(input?.text ?? "").trim()
-    if (!text) return skip("empty-text")
-
-    const active = input?.active
-    if (!Array.isArray(active)) return skip("state-unknown")
-
-    const pick = input?.pick
-    const server = String(pick?.server ?? "").trim()
-    const score = Number(pick?.score ?? 0) || 0
-    if (!server) return skip("no-pick")
-    if (score < SCORE_FLOOR) return skip("low-score", score)
-
-    if (input.pick?.server && isMetaQuestion(input.text, input.pick.server)) {
-    return {
-      action: "skip",
-      server: null,
-      score: input.pick.score,
-      line: null,
-      reason: "meta-question",
-    }
+  if (current !== "auto" && current !== "hint") {
+    return { action: "skip", server, line: "", reason: "mode" };
   }
-  // A short message that merely names the server (no task keywords) must not arm it.
-  if (input.pick?.server && input.pick.score <= 5) {
-    const t = foldAscii(input.text)
-    if (t.length < 60 && t.includes(foldAscii(input.pick.server))) {
-      return {
-        action: "skip",
-        server: null,
-        score: input.pick.score,
-        line: null,
-        reason: "name-only",
-      }
-    }
+  if (!text.trim()) {
+    return { action: "skip", server, line: "", reason: "empty" };
   }
-  const always = Array.isArray(input.always) ? input.always : CORE_SERVERS
-  if (always.includes(server)) return skip("core-server", score)
-    if (active.includes(server)) return skip("already-active", score)
-
-    const used = Array.isArray(input?.used) ? input.used : []
-    if (used.includes(server)) return skip("session-used", score)
-
-    const ttl = Number(input?.ttlMinutes ?? DEFAULT_TTL_MINUTES) || DEFAULT_TTL_MINUTES
-    return {
-      action: mode === "hint" ? "hint" : "activate",
-      server,
-      score,
-      line: systemLine(server, ttl),
-      reason: mode === "hint" ? "hint" : "auto",
-    }
-  } catch {
-    return skip("error")
+  if (isHarnessText(text)) {
+    return { action: "skip", server, line: "", reason: "harness" };
   }
+  if (!server) {
+    return { action: "skip", server: null, line: "", reason: "no-candidate" };
+  }
+  if (score < floor) {
+    return { action: "skip", server, line: "", reason: "floor" };
+  }
+  if (isNegative(text, server, keywords)) {
+    return { action: "skip", server, line: "", reason: "negative" };
+  }
+  if ((input.cooldown ?? []).includes(server)) {
+    return { action: "skip", server, line: "", reason: "cooldown" };
+  }
+  if (core.includes(server)) {
+    return { action: "skip", server, line: "", reason: "core" };
+  }
+  if ((input.stopped ?? []).includes(server)) {
+    return { action: "skip", server, line: "", reason: "stopped" };
+  }
+  if ((input.active ?? []).includes(server)) {
+    return { action: "skip", server, line: "", reason: "already-active" };
+  }
+  if (used.includes(server)) {
+    return { action: "skip", server, line: "", reason: "session-used" };
+  }
+  if (used.length >= cap) {
+    return { action: "hint", server: null, line: capHintLine(server, cap), reason: "cap" };
+  }
+  if (current === "hint") {
+    // Hint mode never writes the config; it still announces what would be armed.
+    return { action: "hint", server, line: systemLine(server), reason: "hint" };
+  }
+  return { action: "activate", server, line: systemLine(server), reason: "auto" };
 }
 
+/** Inert plugin shape, so a broken import never takes the harness down. */
 export default {
-  id: "mcp-activator-core",
-  async setup(): Promise<void> {
-    /* no hooks: this module is imported by mcp-activator.ts and by tests */
-  },
-}
+  id: "oc-mcp-activator-core",
+  server: async () => ({}),
+};
