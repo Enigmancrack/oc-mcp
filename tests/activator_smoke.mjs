@@ -134,7 +134,7 @@ check(
 )
 const autoLines = await turn("s-auto", "vytvoř pull request na githubu")
 check(autoLines.length === 1, `exactly one system line (got ${autoLines.length})`)
-check(autoLines[0] === "[mcp-activator] github aktivni (30m).", `line text: ${JSON.stringify(autoLines[0])}`)
+check(autoLines[0] === "[mcp-activator] github aktivni (2m).", `line text: ${JSON.stringify(autoLines[0])}`)
 check(!denyActions().includes("github_*"), "github deny rule removed from config")
 check(denyActions().includes("playwright_*"), "unrelated deny rule preserved")
 check(denyActions().includes("skill"), "non-server deny rule preserved")
@@ -147,7 +147,7 @@ process.env.MCP_ACTIVATOR = "hint"
 const hintLines = await turn("s-hint", "udělej screenshot stránky v prohlížeči")
 check(hintLines.length === 1, `exactly one system line (got ${hintLines.length})`)
 check(
-  hintLines[0] === "[mcp-activator] playwright aktivni (30m).",
+  hintLines[0] === "[mcp-activator] playwright aktivni (2m).",
   `line text: ${JSON.stringify(hintLines[0])}`,
 )
 check(denyActions().includes("playwright_*"), "playwright still hidden")

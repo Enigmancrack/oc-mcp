@@ -21,7 +21,7 @@ export const CORE_SERVERS: readonly string[] = []
 /** A keyword hit is +1, so 2 means at least two independent signals. */
 export const SCORE_FLOOR = 2
 
-export const DEFAULT_TTL_MINUTES = 30
+export const DEFAULT_TTL_MINUTES = 2
 
 export interface ScorePick {
   server: string
