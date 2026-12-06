@@ -42,7 +42,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import NoReturn
 
-VERSION = "4.0.0"
+VERSION = "4.1.0"
 
 HOME = Path.home()
 CONFIG = Path(os.environ.get("OC_MCP_CONFIG") or HOME / ".config/opencode/opencode.json")
@@ -73,6 +73,7 @@ SETTINGS_DEFAULTS = {
     "cooldown_minutes": 10,     # plugin: never auto-arm a server it just turned off
     "score_floor": 3,           # plugin: minimum intent score before it arms anything
     "intents": None,            # path to an extra intent map, optional
+    "blocked": [],              # servers the plugin must never auto-arm
 }
 
 
@@ -116,6 +117,25 @@ def setting_int(key: str) -> int:
         return max(0, int(float(load_settings().get(key, 0) or 0)))
     except (TypeError, ValueError):
         return 0
+
+
+def save_settings(updates: dict) -> None:
+    raw: dict = {}
+    try:
+        loaded = json.loads(SETTINGS.read_text())
+        if isinstance(loaded, dict):
+            raw = loaded
+    except (OSError, json.JSONDecodeError):
+        raw = {}
+    raw.update(updates)
+    SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SETTINGS.with_suffix(".tmp")
+    tmp.write_text(json.dumps(raw, indent=2) + "\n")
+    os.replace(tmp, SETTINGS)
+
+
+def blocked() -> set[str]:
+    return {str(n) for n in (load_settings().get("blocked") or [])}
 
 
 def core() -> tuple[str, ...]:
@@ -786,7 +806,20 @@ def notify_desktop(title: str, body: str) -> None:
         pass
 
 
+def cmd_block(names: list[str], add: bool) -> int:
+    current = blocked()
+    new = (current | set(names)) if add else (current - set(names))
+    save_settings({"blocked": sorted(new)})
+    print(("blocked: " if add else "unblocked: ") + ", ".join(sorted(set(names))))
+    return 0
+
+
 def cmd_on(names: list[str], ttl: int | None, keep: bool, skip: bool, quiet: bool) -> int:
+    released = sorted(blocked() & set(names))
+    if released:
+        save_settings({"blocked": sorted(blocked() - set(released))})
+        if not quiet:
+            print("  unblocked: " + ", ".join(released))
     updates = {name: (None if keep else int(time.time()) + int(ttl or DEFAULT_TTL))
                for name in names}
     changed = apply_cfg(names, False, False, skip, quiet, expiry=updates)
@@ -1317,6 +1350,29 @@ def command_args(spec: dict) -> list[str]:
     return [str(part) for part in cmd]
 
 
+ENGINE_NAME = "opencode"
+
+
+def engine_token(token: str) -> bool:
+    """One argv element names the engine: `opencode`, `/usr/bin/opencode`,
+    `./opencode`, or a shell payload that runs it (`exec opencode serve`)."""
+    if not token:
+        return False
+    for word in token.replace("=", " ").split():
+        if os.path.basename(word.rstrip("/")) == ENGINE_NAME:
+            return True
+    return False
+
+
+def is_engine_argv(argv: list[str]) -> bool:
+    """True when ANY argv element names `opencode`, not only argv[0].
+
+    A wrapper keeps the engine out of argv[0] — `snip run -- opencode serve` —
+    so a basename-of-argv[0] check alone lets reconcile kill the engine.
+    """
+    return bool(argv) and any(engine_token(part) for part in argv)
+
+
 def matches_command(argv: list[str], cmd: list[str]) -> bool:
     """Exact basename of argv[0] + the configured args as an argv prefix."""
     if not argv or not cmd:
@@ -1333,6 +1389,7 @@ def server_processes(table: dict[int, dict], spec: dict, skip: set[int]) -> list
         return []
     roots = [pid for pid, info in table.items()
              if pid not in skip and info["state"] != "Z"
+             and not is_engine_argv(info["argv"])
              and matches_command(info["argv"], cmd)]
     if not roots:
         return []
@@ -1348,13 +1405,14 @@ def server_processes(table: dict[int, dict], spec: dict, skip: set[int]) -> list
             info = table.get(child)
             if info is not None and info["state"] == "Z":
                 continue
+            if info is not None and is_engine_argv(info["argv"]):
+                continue  # never enter an engine subtree (wrapper -> engine -> servers)
             found.append(child)
             stack.append(child)
     out = []
     for pid in sorted(found):
-        argv = table[pid]["argv"]
-        if argv and os.path.basename(argv[0]) == "opencode":
-            continue  # never the engine itself
+        if is_engine_argv(table[pid]["argv"]):
+            continue  # never the engine itself, even behind a wrapper
         out.append(pid)
     return out
 
@@ -1381,20 +1439,32 @@ def _alive(pid: int) -> bool:
 
 
 def kill_tree(pids: list[int], dry_run: bool = False,
-              grace: float = KILL_GRACE) -> list[dict]:
-    """SIGTERM the group (or the pid), wait up to `grace` s, then SIGKILL survivors."""
+              grace: float = KILL_GRACE, skip: set[int] | None = None,
+              procs: dict[int, dict] | None = None) -> list[dict]:
+    """SIGTERM the group (or the pid), wait up to `grace` s, then SIGKILL survivors.
+
+    Refuses the engine (`opencode` in ANY argv element, so a `snip run -- ... opencode`
+    wrapper cannot smuggle it in), ourselves and every ancestor, and never signals a
+    process group that contains one of them.
+    """
     rows: list[dict] = []
     own_pid = os.getpid()
     own_group = os.getpgrp()
+    table = procs if procs is not None else proc_table()
+    protect = set(skip or ()) | proc_ancestors(table) | {0, 1, own_pid}
     for pid in pids:
-        info = proc_info(pid)
-        if info is None or info["state"] == "Z" or pid in (0, 1, own_pid):
+        info = table.get(pid) or proc_info(pid)
+        if info is None or info["state"] == "Z" or pid in protect:
             continue
-        argv = info["argv"]
-        if argv and os.path.basename(argv[0]) == "opencode":
+        if is_engine_argv(info["argv"]):
             continue
         pgid = info["pgid"]
         group = pgid == pid and pgid > 1 and pgid != own_group
+        if group:
+            members = [other for other, row in table.items() if row["pgid"] == pgid]
+            unsafe = any(other in protect or is_engine_argv(table[other]["argv"])
+                         for other in members)
+            group = not unsafe  # a group kill would also hit an engine/ancestor
         row = {"pid": pid, "pgid": pgid, "group": group}
         rows.append(row)
         if dry_run:
@@ -1454,7 +1524,7 @@ def reconcile(dry_run: bool = False, quiet: bool = False,
         pids = server_processes(procs, spec, skip)
         if not pids:
             continue
-        rows = kill_tree(pids, dry_run=dry_run)
+        rows = kill_tree(pids, dry_run=dry_run, skip=skip, procs=procs)
         if not rows:
             continue
         for row in rows:
@@ -1579,7 +1649,10 @@ def engine_rows(procs: dict[int, dict] | None = None) -> list[dict]:
         kids = descendants(pid)
         alive = sorted({
             name for name, cmd in cmds.items()
-            if any(matches_command(procs[k]["argv"], cmd) for k in kids if k in procs)
+            # a process that names the engine is never one of its servers
+            if any(matches_command(procs[k]["argv"], cmd)
+                   and not is_engine_argv(procs[k]["argv"])
+                   for k in kids if k in procs)
         })
         rows.append({
             "pid": pid,
@@ -1917,6 +1990,10 @@ def build_parser() -> tuple[Parser, dict[str, argparse.ArgumentParser]]:
     sp.add_argument("--keep-running", action="store_true",
                     help="deprecated, staying connected is now the default")
     sp = sub("auto", "hide every server that is not in `always` (connected by default)")
+    sp = sub("block", "never auto-arm these servers (manual `on` releases the block)")
+    sp.add_argument("names", nargs="+")
+    sp = sub("unblock", "let the plugin auto-arm these servers again")
+    sp.add_argument("names", nargs="+")
     sp = sub("init", "write the user policy file (always[], ttl, stop_when_hidden)")
     sp.add_argument("--always", default="", metavar="a,b",
                     help="servers that stay visible and running")
@@ -2013,6 +2090,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_policy()
     if cmd == "status":
         return cmd_status(args.json)
+    if cmd == "block":
+        return cmd_block(list(args.names), True)
+    if cmd == "unblock":
+        return cmd_block(list(args.names), False)
     if cmd == "init":
         return cmd_init(args.always, bool(args.force), bool(getattr(args, "project", False)))
     if cmd == "on":

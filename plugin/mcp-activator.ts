@@ -140,6 +140,15 @@ function cooldownMinutes(): number {
   return n
 }
 
+function blockedServers(): string[] {
+  try {
+    const raw = JSON.parse(readFileSync(settings(), "utf8"))
+    return Array.isArray(raw?.blocked) ? raw.blocked.map(String) : []
+  } catch {
+    return []
+  }
+}
+
 function stoppedServers(): string[] {
   try {
     const cfg = JSON.parse(readFileSync(CONFIG, "utf8"))
@@ -573,6 +582,10 @@ export default {
         }
 
         const server = String(decision.server)
+        if (blockedServers().includes(server)) {
+          logDecision(current, turn.text, pick, "skip:blocked", 0)
+          return
+        }
         if (CORE_SERVERS.includes(server)) return // defence in depth; core never activates
         if (stoppedServers().includes(server)) {
           event.system.push({

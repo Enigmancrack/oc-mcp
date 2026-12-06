@@ -818,6 +818,15 @@ class ReconcileTests(CliV4):
         state = {row["server"]: row["state"] for row in ps["servers"]}
         self.assertEqual(state["fake-mcp"], "hidden")
 
+    def test_engine_hidden_behind_a_shell_is_never_killed(self):
+        """A wrapper can hide the engine: every argv element must be inspected."""
+        proc = self.spawn_server(["sh", "-c", "sleep 300", "opencode"])
+        self.hide_server("fake-mcp", command=["sh", "-c", "sleep 300", "opencode"])
+        data = self.assert_json(self.run_cli("reconcile", "--json"))
+        self.assertEqual(data["killed_count"], 0, data)
+        time.sleep(0.2)
+        self.assertIsNone(proc.poll(), "engine token anywhere in argv must block the kill")
+
     def test_bare_deny_rule_is_not_a_stop_signal(self):
         proc = self.spawn_server()
         self.hide_server("fake-mcp", stop=False)  # exactly what `off --keep-running` writes
@@ -1233,7 +1242,25 @@ class CorpusTests(ModuleBase):
 
     def setUp(self):
         super().setUp()
+        # Pin the policy to the map that ships in the repo. Left at the module
+        # default (~/.config/opencode/mcp-intents.json) a bare CI runner has no
+        # map at all, so every sentence scored 0 and the arming half missed
+        # silently — that measured the machine, not the corpus.
+        self._intents = M.INTENTS
+        setattr(M, "INTENTS", INTENTS)
         self.keywords = negative_keywords()
+
+    def tearDown(self):
+        setattr(M, "INTENTS", self._intents)
+        super().tearDown()
+
+    def test_corpus_uses_the_shipped_intent_map(self):
+        """A missing or empty map is exactly the silent failure this pins down."""
+        self.assertEqual(M.INTENTS, INTENTS)
+        table = M.load_intents()
+        self.assertTrue(table, f"empty intent map: {INTENTS}")
+        missing = [want for _text, want in ARM_CORPUS if want not in table]
+        self.assertEqual(missing, [], f"intent map has no entry for {missing}")
 
     def test_corpus_has_thirty_sentences(self):
         self.assertEqual(len(ARM_CORPUS), 15)
