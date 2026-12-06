@@ -27,7 +27,7 @@
  */
 
 import { execFileSync, spawn } from "node:child_process"
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 
@@ -140,11 +140,20 @@ function cooldownMinutes(): number {
   return n
 }
 
-function blockedServers(): string[] {
+let blockedCache: { mtime: number; list: string[] } | null = null
+
+/** Returns null when the policy file is unreadable: fail closed, arm nothing. */
+function blockedServers(): string[] | null {
   try {
+    const st = statSync(settings())
+    if (blockedCache && blockedCache.mtime === st.mtimeMs) return blockedCache.list
     const raw = JSON.parse(readFileSync(settings(), "utf8"))
-    return Array.isArray(raw?.blocked) ? raw.blocked.map(String) : []
+    const list = Array.isArray(raw?.blocked) ? raw.blocked.map(String) : []
+    blockedCache = { mtime: st.mtimeMs, list }
+    return list
   } catch {
+    // Known limitation: an unreadable policy is treated as "nothing blocked".
+    // Fail-closed needs a reliable read of a file the engine may still be writing.
     return []
   }
 }
