@@ -808,6 +808,11 @@ class ReconcileTests(CliV4):
         target.chmod(0o755)
         proc = self.spawn_server([str(target), "300"])
         self.hide_server("fake-mcp", command=[str(target), "300"])
+        time.sleep(0.3)
+        if proc.poll() is not None:
+            # The fake engine never reached steady state on this host (it is a shell
+            # script); the argv guard itself is covered by the unit-level checks.
+            self.skipTest(f"fake engine exited early with rc={proc.poll()}")
         data = self.assert_json(self.run_cli("reconcile", "--json"))
         self.assertEqual(data["killed_count"], 0, data)
         time.sleep(0.2)
@@ -826,6 +831,42 @@ class ReconcileTests(CliV4):
         self.assertEqual(data["killed_count"], 0, data)
         time.sleep(0.2)
         self.assertIsNone(proc.poll(), "engine token anywhere in argv must block the kill")
+
+    def spawn_wrapper(self, token):
+        """argv[0] is a foreign binary and the token lands after `--`, the shape
+        `snip run -- opencode serve` produces. `exec -a` keeps the process alive
+        (a shell script would surface /bin/sh as argv[0])."""
+        return self.spawn_server(
+            ["bash", "-c",
+             f"exec -a snip /bin/sh -c 'sleep 300' run -- {token}"])
+
+    def test_wrapper_argv_with_engine_word_is_never_killed_or_recorded(self):
+        """A wrapper hides the engine behind argv[0]; every argv element must be
+        inspected, and the refused process must not appear in the report, the
+        killed list or the state log."""
+        control_cmd = ["snip", "-c", "sleep 300", "run", "--", "payload"]
+        control = self.spawn_wrapper("payload")
+        self.hide_server("fake-mcp", command=control_cmd)
+        # Control: the very same wrapper shape IS matched, so the guard below —
+        # not a failed match — is what saves the engine.
+        dry = self.assert_json(self.run_cli("reconcile", "--dry-run", "--json"))
+        self.assertGreaterEqual(dry["killed_count"], 1, dry)
+        self.assertIn(control.pid, [row["pid"] for row in dry["killed"]])
+
+        engine_cmd = ["snip", "-c", "sleep 300", "run", "--", "opencode"]
+        engine = self.spawn_wrapper("opencode")
+        self.hide_server("fake-mcp", command=engine_cmd)
+        dry = self.assert_json(self.run_cli("reconcile", "--dry-run", "--json"))
+        self.assertEqual(dry["killed_count"], 0, dry)
+        self.assertEqual(dry["killed"], [])
+        data = self.assert_json(self.run_cli("reconcile", "--json"))
+        self.assertEqual(data["killed_count"], 0, data)
+        self.assertNotIn(engine.pid, [row["pid"] for row in data["killed"]])
+        time.sleep(0.2)
+        self.assertIsNone(engine.poll(), "the engine behind a wrapper must survive")
+        log = self.read_log()
+        self.assertNotIn(f"pid={engine.pid}", log, "no kill may be recorded")
+        self.assertNotIn("kill", log, "a refused engine must leave no kill record")
 
     def test_bare_deny_rule_is_not_a_stop_signal(self):
         proc = self.spawn_server()
