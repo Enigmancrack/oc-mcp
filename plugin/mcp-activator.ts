@@ -142,8 +142,8 @@ function cooldownMinutes(): number {
 
 let blockedCache: { mtime: number; list: string[] } | null = null
 
-/** Returns null when the policy file is unreadable: fail closed, arm nothing. */
-function blockedServers(): string[] | null {
+/** Cached blocked list; an unreadable policy is treated as empty (documented). */
+function blockedServers(): string[] {
   try {
     const st = statSync(settings())
     if (blockedCache && blockedCache.mtime === st.mtimeMs) return blockedCache.list
