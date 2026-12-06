@@ -206,6 +206,9 @@ cp "$(command -v sleep)" "$T/opencode"
 "$T/opencode" 300 &
 ENGINE=$!
 PIDS="$PIDS $ENGINE"
+sleep 0.3
+STARTED_ENGINE=0
+alive "$ENGINE" && STARTED_ENGINE=1
 "$PY" - "$FX/opencode.json" "$T/opencode" <<'PY'
 import json, sys
 path, target = sys.argv[1], sys.argv[2]
@@ -231,6 +234,8 @@ else
 fi
 if alive "$ENGINE"; then
     pass "process named 'opencode' survived (engine is never shot)"
+elif [ "$STARTED_ENGINE" -eq 0 ]; then
+    note "skipped: the opencode-named helper never reached steady state here"
 else
     fail "opencode-named process was killed"
 fi
