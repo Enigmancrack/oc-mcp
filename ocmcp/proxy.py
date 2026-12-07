@@ -400,8 +400,13 @@ def _debug_log():
     return log
 
 
-def build_server(servers_path=None, max_children=8, call_timeout=120.0, state_dir=None):
-    """Discovery -> ChildManager -> ProxyServer in one step."""
+def build_server(servers_path=None, max_children=8, call_timeout=120.0, state_dir=None,
+                 suggest_fn=None):
+    """Discovery -> ChildManager -> ProxyServer in one step.
+
+    ``suggest_fn`` is the caller's ranking function (the CLI's intent-aware
+    ``suggest``); without it ``mcp_search`` degrades to plain name matching.
+    """
     from .children import ChildManager
     from .discovery import load_servers
 
@@ -413,7 +418,7 @@ def build_server(servers_path=None, max_children=8, call_timeout=120.0, state_di
         max_children=max_children,
         call_timeout=call_timeout,
     )
-    return ProxyServer(manager, server_instructions="")
+    return ProxyServer(manager, server_instructions="", suggest_fn=suggest_fn)
 
 
 def _flush_notifications(server, stdout, notify):

@@ -1302,7 +1302,8 @@ def cmd_proxy(servers_path: str | None, max_children: int,
         fail(f"server config not found: {path}")
     try:
         server = build_server(path, max_children=max_children,
-                              call_timeout=call_timeout, state_dir=STATE)
+                              call_timeout=call_timeout, state_dir=STATE,
+                              suggest_fn=suggest)
     except (OSError, ValueError) as exc:
         fail(str(exc))
     return serve(server)
