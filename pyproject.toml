@@ -1,0 +1,73 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "oc-mcp"
+version = "5.0.0"
+description = "One stdio MCP server in front of N children: servers stay connected but only the one the current request needs is activated."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Enigmancrack" }]
+keywords = [
+    "mcp",
+    "model-context-protocol",
+    "gateway",
+    "proxy",
+    "opencode",
+    "claude",
+    "cursor",
+    "context",
+    "lazy",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: System :: Systems Administration",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Enigmancrack/oc-mcp"
+Repository = "https://github.com/Enigmancrack/oc-mcp"
+Issues = "https://github.com/Enigmancrack/oc-mcp/issues"
+Changelog = "https://github.com/Enigmancrack/oc-mcp/blob/main/CHANGELOG.md"
+
+[project.scripts]
+oc-mcp = "ocmcp.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["ocmcp"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"oc-mcp" = "ocmcp/_cli.py"
+"intents/cs-en.json" = "ocmcp/intents/cs-en.json"
+"systemd/oc-mcp-reaper.service" = ".data/data/share/oc-mcp/oc-mcp-reaper.service"
+"systemd/oc-mcp-reaper.timer" = ".data/data/share/oc-mcp/oc-mcp-reaper.timer"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/pyproject.toml",
+    "/README.md",
+    "/LICENSE",
+    "/CHANGELOG.md",
+    "/SECURITY.md",
+    "/oc-mcp",
+    "/ocmcp",
+    "/intents",
+    "/systemd",
+    "/tests",
+]

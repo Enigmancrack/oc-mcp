@@ -1,6 +1,6 @@
 {
   "name": "oc-mcp",
-  "version": "4.2.0",
+  "version": "5.0.0",
   "description": "Keeps every MCP server out of the model context and brings back only the one the current request needs (OpenCode policy layer: permission deny + lazy stop).",
   "license": "MIT",
   "bin": {

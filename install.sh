@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Install oc-mcp: CLI, plugin, systemd reaper, policy file.
+# Install oc-mcp: CLI, plugin, systemd reaper, policy file, ocmcp/ package.
 # Everything lands in the user's home. Nothing is started except the user timer.
 # Idempotent: re-running never overwrites an existing policy file or intent map.
 #   OC_MCP_INSTALL_NO_SYSTEMD=1   skip every systemctl call (containers, tests)
-#   BIN_DIR/PLUGIN_DIR/UNIT_DIR/CONF_DIR/STATE_DIR  override install paths
+#   BIN_DIR/PLUGIN_DIR/UNIT_DIR/CONF_DIR/STATE_DIR/LIB_DIR  override install paths
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="${BIN_DIR:-$HOME/.local/bin}"
+LIB_DIR="${LIB_DIR:-$HOME/.local/lib/oc-mcp}"
 PLUGIN_DIR="${PLUGIN_DIR:-$HOME/.config/opencode/plugins}"
 UNIT_DIR="${UNIT_DIR:-$HOME/.config/systemd/user}"
 CONF_DIR="${CONF_DIR:-$HOME/.config/oc-mcp}"
@@ -27,6 +28,28 @@ say "version  $VERSION"
 
 say "plugin   $PLUGIN_DIR/mcp-activator.ts + activator-core.ts"
 install -m644 "$REPO/plugin/mcp-activator.ts" "$REPO/plugin/activator-core.ts" "$PLUGIN_DIR/"
+
+# ---------------------------------------------------------------- ocmcp package
+# The CLI is a single file that imports `ocmcp` lazily. Two lookup paths matter:
+#   * `_discovery()` (oc-mcp:1329) inserts ~/.local/lib/oc-mcp itself, so
+#     import/export/clients/mode work from this copy alone;
+#   * `cmd_proxy()` (oc-mcp:1293) inserts only the script's own directory, so the
+#     package is also linked into BIN_DIR next to the CLI (= sys.path[0]).
+# Copy + symlink is the PYTHONPATH-free install: no environment variable, no
+# edit to the CLI file, and a real directory at BIN_DIR/ocmcp is never replaced.
+if [[ -d "$REPO/ocmcp" ]]; then
+  say "package  $LIB_DIR/ocmcp"
+  mkdir -p "$LIB_DIR"
+  rm -rf "$LIB_DIR/ocmcp"
+  cp -R "$REPO/ocmcp" "$LIB_DIR/ocmcp"
+  find "$LIB_DIR/ocmcp" -name '__pycache__' -type d -prune -exec rm -rf {} + 2>/dev/null || true
+  if [[ -e "$BIN_DIR/ocmcp" && ! -L "$BIN_DIR/ocmcp" ]]; then
+    say "link     $BIN_DIR/ocmcp exists and is not a symlink — left alone"
+  else
+    ln -sfn "$LIB_DIR/ocmcp" "$BIN_DIR/ocmcp"
+    say "link     $BIN_DIR/ocmcp -> $LIB_DIR/ocmcp"
+  fi
+fi
 
 # ---------------------------------------------------------------- policy
 # New file: `init` writes every key of SETTINGS_DEFAULTS (always, ttl_minutes,

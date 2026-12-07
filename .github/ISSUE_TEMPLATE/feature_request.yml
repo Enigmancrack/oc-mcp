@@ -1,0 +1,62 @@
+name: Feature request
+description: A client to support, a meta-tool, a proxy behaviour or a CLI improvement
+title: "[feat] "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The design constraints of this project are narrow on purpose: Python standard library
+        only, no runtime dependencies, no network calls, no daemon, and deny-rule mode must keep
+        working exactly as it does today. A request that needs a third-party package will
+        probably be answered with an alternative rather than a merge — better to know now.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you are trying to do and where oc-mcp gets in the way. Describe the situation, not the solution.
+      placeholder: "Claude Desktop starts every server eagerly, so a 12-server config costs ..."
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you propose
+      description: The command, flag or tool shape you have in mind. Exact syntax helps.
+      placeholder: |
+        oc-mcp export --to windsurf
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - proxy mode
+        - meta-tools
+        - client import / export / clients
+        - deny-rule mode (OpenCode)
+        - plugin / reaper
+        - installer / packaging
+        - docs
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
+      description: Including "I can do it by hand with …" — sometimes the honest answer is a doc line.
+  - type: textarea
+    id: compat
+    attributes:
+      label: Compatibility impact
+      description: Does it change an existing config file, subcommand output, or the default mode? 4.x/5.x users must not have to migrate.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: This can be implemented with the Python standard library only
+          required: true
+        - label: This does not require a network call from oc-mcp itself
+          required: true

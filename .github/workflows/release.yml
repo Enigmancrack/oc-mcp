@@ -1,0 +1,92 @@
+name: release
+
+# Tag `v*` -> sdist+wheel attached to the GitHub Release and published to PyPI
+# via Trusted Publishing (OIDC). No API token lives in this repo: the `publish`
+# job only works once the owner registers this workflow as the trusted publisher
+# for the `oc-mcp` project on pypi.org (see README, "Releasing").
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build sdist + wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          version: latest
+
+      - name: tag matches VERSION
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          ver=$(grep -m1 -oE '^VERSION[[:space:]]*=[[:space:]]*"[^"]+"' oc-mcp | grep -oE '"[^"]+"' | tr -d '"')
+          echo "tag=$tag VERSION=$ver"
+          test -n "$ver"
+          test "$tag" = "$ver"
+
+      - name: uv build
+        run: uv build
+
+      - name: dist contents
+        run: ls -l dist/
+
+      - name: upload dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: github release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: attach sdist + wheel to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+
+  publish:
+    name: publish to pypi (trusted publishing)
+    needs: build
+    runs-on: ubuntu-latest
+    # Soft until the owner configures the trusted publisher on pypi.org:
+    # a missing registration must not turn the release red.
+    continue-on-error: true
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+
+      - name: pypi publish
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

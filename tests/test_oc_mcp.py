@@ -8,15 +8,23 @@ status --json, help/ttl/removed-command exit codes, concurrency.
 Every CLI run sets OC_MCP_NO_RELOAD=1 and points --config/--manifest/--state-dir at a
 fresh mkdtemp, so nothing under ~/.config or ~/.local is read-modified-written.
 Set OC_MCP_BIN to test a different oc-mcp build.
+
+Teardown kills the fake servers with SIGKILL, never SIGTERM: TERM_IGNORER is
+``sh -c 'trap "" TERM; sleep 300'`` on purpose, and the CLI under test launches
+its own copy in a new session which reparents to pid 1 as soon as the CLI exits.
+Such a TERM-ignoring orphan cannot be reaped politely, so a clean run is only
+measurable with an unconditional KILL of every pid carrying this run's env marker.
 """
 
 from __future__ import annotations
 
+import atexit
 import importlib.machinery
 import importlib.util
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -26,8 +34,17 @@ from datetime import datetime
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+from ocmcp.procs import descendants as _descendants  # noqa: E402
+
 # Refuse to write the operator's real config from any test subprocess.
 os.environ["OC_MCP_TEST_GUARD"] = "1"
+# Every process this run starts inherits the marker (CLI subprocess -> fake servers),
+# so orphans that reparented to pid 1 stay identifiable at teardown.
+_RUN_TAG = f"OC_MCP_TEST_TAG={os.getpid()}-{int(time.time() * 1000)}"
+os.environ["OC_MCP_TEST_TAG"] = _RUN_TAG.split("=", 1)[1]
+SPAWNED_PIDS: list[int] = []
 
 BIN = Path(os.environ.get("OC_MCP_BIN") or REPO / "oc-mcp").resolve()
 SERVERS = ["enigma-memory", "context7", "scrapling", "seznam", "sandbox-mcp", "github",
@@ -343,10 +360,12 @@ class CliBase(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        kill_leftovers()
         shutil.rmtree(cls.root, ignore_errors=True)
 
     def setUp(self):
         self.base = Path(tempfile.mkdtemp(dir=self.root))
+        self.addCleanup(kill_leftovers)
         self.live = self.base / "opencode.json"
         self.manifest = self.base / "manifest.json"
         self.state = self.base / "state"
@@ -647,10 +666,12 @@ TERM_IGNORER = ["sh", "-c", 'trap "" TERM; sleep 300']
 
 def spawn(args, **kwargs):
     """Child in its own session, so a group SIGKILL cannot touch the test runner."""
-    return subprocess.Popen(
+    proc = subprocess.Popen(
         list(args), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         stdin=subprocess.DEVNULL, start_new_session=kwargs.pop("new_session", True),
         **kwargs)
+    SPAWNED_PIDS.append(proc.pid)
+    return proc
 
 
 def proc_state(pid):
@@ -682,6 +703,58 @@ def stop_proc(proc):
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
         pass
+
+
+def _tagged_pids():
+    """Pids whose environment carries this run's marker (fake servers, however forked)."""
+    needle = _RUN_TAG.encode()
+    found = set()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return found
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/environ", "rb") as fh:
+                blob = fh.read()
+        except OSError:
+            continue
+        if needle in blob.split(b"\0"):
+            found.add(int(entry))
+    return found
+
+
+def kill_leftovers():
+    """SIGKILL every fake server this run started; TERM is useless here by design.
+
+    Covers the recorded pids, this process's live descendants, and every pid still
+    carrying the run marker - the last set is what catches CLI-spawned servers that
+    reparented to pid 1 after the CLI subprocess exited.
+    """
+    pids = set(SPAWNED_PIDS) | set(_tagged_pids())
+    try:
+        pids |= set(_descendants(os.getpid()))
+    except Exception:  # pragma: no cover - never mask a test result over cleanup
+        pass
+    pids.discard(os.getpid())
+    pids.discard(os.getppid())
+    for pid in sorted(pids):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            continue
+    for pid in sorted(set(SPAWNED_PIDS)):
+        try:
+            os.waitpid(pid, os.WNOHANG)
+        except (ChildProcessError, OSError):
+            pass
+
+
+# Safety net for crashes outside a class cleanup path (import/collection errors,
+# setUpClass failures, Ctrl-C): the marker sweep is idempotent.
+atexit.register(kill_leftovers)
 
 
 def log_stamp(offset=0.0):

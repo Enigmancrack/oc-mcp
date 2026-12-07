@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
+      # Full six-suite + accept.sh run on every supported CPython here; the
+      # darwin and win32 backends are covered by the `macos` / `windows` jobs.
       matrix:
         python: ["3.10", "3.12", "3.13"]
     steps:
@@ -45,8 +47,24 @@ jobs:
           grep -q 'corpus guard: 15/15' suite.log
           grep -q 'suggest accuracy: 100 %' suite.log
 
+      - name: v5 suites (proxy, proxy proof, discovery, procs, cli v5)
+        env:
+          OC_MCP_NO_RELOAD: "1"
+        run: |
+          set -e
+          python3 tests/test_proxy.py
+          bash tests/proxy_proof.sh
+          python3 tests/test_discovery.py
+          python3 tests/test_procs.py
+          python3 tests/test_cli_v5.py
+
       - name: zombie proof (a SIGTERM-ignoring server must die by SIGKILL)
         run: bash tests/zombie_proof.sh
+
+      - name: install bun (tests/accept.sh runs zero checks and exits 0 without it)
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
 
       - name: acceptance gates
         run: bash tests/accept.sh
@@ -74,3 +92,51 @@ jobs:
           OC_MCP_NO_RELOAD: "1"
           MCP_ACTIVATOR_SYNC: "1"
         run: bun tests/activator_smoke.mjs
+
+  macos:
+    name: macos (python 3.12, darwin backend)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: darwin proxy + discovery + procs
+        env:
+          OC_MCP_NO_RELOAD: "1"
+        run: |
+          set -e
+          python3 tests/test_proxy.py
+          python3 tests/test_discovery.py
+          python3 tests/test_procs.py
+
+  # Windows: the proxy runs on real stdio pipes and passes; process control is
+  # best-effort (no /proc, kill_tree falls back to taskkill) and is allowed to
+  # fail until a win32 backend lands. README: "Windows: proxy works, process
+  # control is best-effort". The job never blocks a release.
+  windows:
+    name: windows (python 3.12, proxy + best-effort procs)
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: proxy
+        shell: bash
+        env:
+          OC_MCP_NO_RELOAD: "1"
+        run: python tests/test_proxy.py
+
+      - name: proc control (best-effort on windows)
+        shell: bash
+        continue-on-error: true
+        env:
+          OC_MCP_NO_RELOAD: "1"
+        run: python tests/test_procs.py
+

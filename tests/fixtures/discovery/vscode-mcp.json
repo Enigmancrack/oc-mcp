@@ -1,0 +1,15 @@
+{
+  "inputs": [],
+  "servers": {
+    "github": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": {"GITHUB_TOKEN": "demo"}
+    },
+    "canvas": {
+      "type": "sse",
+      "url": "https://example.invalid/sse"
+    }
+  }
+}

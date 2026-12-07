@@ -1,0 +1,12 @@
+{
+  "theme": "One Dark",
+  "context_servers": {
+    "postgres": {
+      "command": {
+        "path": "uvx",
+        "args": ["mcp-server-postgres"],
+        "env": {"PGHOST": "localhost"}
+      }
+    }
+  }
+}

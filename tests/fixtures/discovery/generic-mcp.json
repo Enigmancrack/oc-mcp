@@ -1,0 +1,9 @@
+{
+  "notes": {
+    "command": ["notes-mcp", "--stdio"],
+    "env": {"VAULT": "/tmp/vault"}
+  },
+  "search": {
+    "command": "search-mcp --serve"
+  }
+}

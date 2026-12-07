@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "weather": {
+      "command": "npx",
+      "args": ["-y", "weather-mcp"],
+      "env": {"API_KEY": "demo"}
+    }
+  },
+  "globalShortcut": "Cmd+Shift+M"
+}

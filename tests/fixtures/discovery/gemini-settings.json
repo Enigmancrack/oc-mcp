@@ -1,0 +1,10 @@
+{
+  "theme": "Default",
+  "mcpServers": {
+    "memory": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-memory"],
+      "env": {"MEMORY_FILE": "/tmp/mem.json"}
+    }
+  }
+}

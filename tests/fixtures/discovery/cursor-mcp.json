@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "sqlite": {
+      "command": "uvx",
+      "args": ["mcp-server-sqlite", "--db", "demo.db"],
+      "env": {"DB": "demo.db"}
+    },
+    "remote": {
+      "url": "https://example.invalid/sse"
+    }
+  }
+}

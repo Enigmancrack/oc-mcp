@@ -1,6 +1,6 @@
 # Handoff — how `oc-mcp` is built
 
-Everything you need to change it without reading all ~2100 lines first.
+Everything you need to change it without reading all 2642 lines first.
 
 ## Mental model: intent vs reality
 
@@ -68,7 +68,7 @@ oc-mcp ps
 If `engines` still lists two pids, something else restarted it; `doctor` names the unit when it
 can resolve one from the cgroup, otherwise it says `unknown unit`.
 
-## Code map (`oc-mcp`, ~2100 lines, Python 3 stdlib)
+## Code map (`oc-mcp`, 2642 lines, Python 3 stdlib)
 
 | Area | Lines (approx.) | Notes |
 |---|---|---|
@@ -78,14 +78,15 @@ can resolve one from the cgroup, otherwise it says `unknown unit`.
 | lock + atomic writes | 276–396 | `state_lock()` (flock, 50 × 100 ms → rc 3), `save_pair()`, `_refuse_real_config_in_tests()` |
 | engine state | 397–457 | `live_state()`, `wait_ready()`, `reload_engine()` |
 | transaction | 458–570 | `Tx` — one read-modify-write pass, `commit()` decides about reload |
-| intents / suggest | 570–810 | `fold()` (NFKD), `tokens()`, `tok_match()`, `suggest()`, `score_all()` |
-| commands | 810–1270 | `cmd_*`, one function per subcommand |
-| process table | 1273–1400 | `proc_info()`, `proc_table()`, `matches_command()`, `server_processes()`, `should_be_stopped()` |
-| reconcile | 1405–1500 | `kill_tree()` (TERM, grace, KILL), `reconcile()` (`--dry-run`, `--json`) |
-| engines / doctor data | 1501–1655 | `unit_dirs()`, `engine_rows()`, `zombie_rows()`, `engine_warnings()`, `doctor()` |
-| ps / trace / stats | 1656–1890 | `ps_rows()`, `cmd_trace()`, `log_events()`, `stats_extra()`, `last_use()` |
-| argparse | 1912–2007 | `build_parser()`, `sub()` |
-| dispatch | 2008+ | `main()`; settings path resolved here once per call |
+| intents / suggest | 580–747 | `fold()` (NFKD), `tokens()`, `tok_match()`, `suggest()`, `score_all()` |
+| commands | 748–1289 | `cmd_*`, one function per subcommand |
+| proxy + v5 commands | 1290–1649 | `cmd_proxy`, `_discovery`, `cmd_export`/`cmd_import`/`cmd_clients`/`cmd_mode`, `proxy_warnings`, `parse_ttl` |
+| process table | 1650–1894 | `proc_info()`, `proc_table()`, `matches_command()`, `server_processes()`, `should_be_stopped()` |
+| reconcile | 1895–2010 | `kill_tree()` (TERM, grace, KILL), `reconcile()` (`--dry-run`, `--json`) |
+| engines / doctor data | 2011–2206 | `unit_dirs()`, `engine_rows()`, `zombie_rows()`, `engine_warnings()`, `doctor()` |
+| ps / trace / stats | 2207–2401 | `ps_rows()`, `cmd_trace()`, `log_events()`, `stats_extra()`, `last_use()` |
+| argparse | 2402–2538 | `build_parser()`, `sub()` |
+| dispatch | 2539+ | `main()`; settings path resolved here once per call |
 
 Rule: **no server name in the code.** Any literal name belongs in the user's config or in an
 intent map. `foreign_proof.sh` greps the shipped files for the reference servers by word boundary
@@ -169,7 +170,7 @@ for the original bug: a fake server that ignores SIGTERM must be gone within 5 s
 | Issue | Status |
 |---|---|
 | A second `opencode serve` engine → servers exist twice | detected and reported by `doctor` (`engines`, `warnings`), never auto-fixed; operator disables the unit (above) |
-| Process stops are POSIX-only (`/proc`, `pgid`) | documented limitation; Windows unsupported |
+| Process stops are POSIX-only (`/proc`, `pgid`) | win32 backend exists; Windows process control is best-effort |
 | `github-mcp-server` logs `duplicate initialize received` after a reload | upstream; needs a full OpenCode restart, not fixable here |
 | Config write triggers OpenCode's watcher → stream hiccup | inherent to live config edits; writes are batched into one pass |
 | Cold start 3–15 s | `always[]` for daily drivers, `--keep-running` for "hidden but warm" |
@@ -185,3 +186,119 @@ for the original bug: a fake server that ignores SIGTERM must be gone within 5 s
    `"ok": true`, `"zombies": []`, one engine.
 4. Bump `VERSION` in `oc-mcp` and the release notes.
 5. `git tag vX.Y.Z && git push --tags`.
+
+## v5
+
+v5 adds the **proxy**: one stdio MCP server that fronts N child servers, so any MCP client
+(Claude Desktop, Cursor, VS Code, Codex, Gemini, Zed) can use the same lazy-loading story
+OpenCode has had since v1. The native deny-rule mode is untouched and remains the default.
+Read [`ARCHITECTURE.md`](ARCHITECTURE.md) before changing anything in `ocmcp/`.
+
+### New files
+
+| File | Role |
+|---|---|
+| `ocmcp/__init__.py` | package marker; `__version__ = "5.0.0"`, kept in step with the CLI's `VERSION` |
+| `ocmcp/cli.py` | console-script entry (`ocmcp.cli:main`); executes the packaged `_cli.py` copy of `./oc-mcp` (or the checkout file) and forwards argv |
+| `pyproject.toml` | hatchling build, no runtime deps, entry point `oc-mcp = ocmcp.cli:main`; wheel force-includes `./oc-mcp`, `intents/` and the systemd units |
+| `ocmcp/jsonrpc.py` | newline-delimited framing, error codes, `read_message`/`write_message` |
+| `ocmcp/children.py` | `Child` + `ChildManager`: spawn, handshake, restart, drain |
+| `ocmcp/meta.py` | `META_TOOLS`, `META_NAMES`, six handlers, `handle()` |
+| `ocmcp/proxy.py` | `ProxyServer` dispatch, resources/prompts passthrough, `build_server()`, `serve()` |
+| `ocmcp/discovery.py` | `CLIENTS`, `client_paths`, `detect`, `import_servers`, `export_config`, `write_config` |
+| `ocmcp/procs.py` | process table for linux/darwin/win32, `descendants`, `kill_tree` |
+| `tests/test_proxy.py`, `tests/proxy_proof.sh` | meta-tool surface, spawn/restart/namespacing, end-to-end stdio |
+| `tests/test_procs.py`, `tests/test_discovery.py` | backends and client adapters |
+| `tests/test_cli_v5.py`, `tests/bench_tokens.py` | `import`/`export`/`clients`/`mode` + doctor warnings; token measurement |
+
+Installed layout: the CLI keeps its single file at `~/.local/bin/oc-mcp`. `install.sh` copies the
+package to `~/.local/lib/oc-mcp/ocmcp` and symlinks it to `~/.local/bin/ocmcp`. Both are needed
+because the CLI looks in two places: `_discovery()` (`oc-mcp:1322-1332`) inserts
+`~/.local/lib/oc-mcp` itself, which covers `import`/`export`/`clients`/`mode`; `cmd_proxy()`
+(`oc-mcp:1291-1294`) inserts only the script's own directory, so the symlink beside the CLI is
+what makes `proxy` importable with no `PYTHONPATH` and no edit to the CLI file. Verified on a
+throwaway `HOME`: `~/.local/bin/oc-mcp proxy` answers `initialize` + `tools/list` with the six
+meta-tools.
+
+Packaged layout (5.0.0): `pyproject.toml` ships the same `./oc-mcp` file inside the wheel as
+`ocmcp/_cli.py`, so `pipx install oc-mcp` / `uv tool install oc-mcp` and `install.sh` run
+byte-identical CLI code — there is no second copy to keep in sync. `ocmcp/cli.py` is only a
+finder plus `argv` forwarder; `_cli.py` is generated by hatchling's `force-include` at build
+time and must never be committed. The version lives in three places that the release wave
+gates in CI: `oc-mcp` (`VERSION`), `ocmcp/__init__.py` (`__version__`) and `package.json`.
+
+### Adding a meta-tool
+
+1. Append one dict to `META_TOOLS` in `ocmcp/meta.py`: `name`, `description` (write it for a
+   model that has no system prompt: say what to do next), `inputSchema`.
+2. Add the name to `META_NAMES` — `proxy.py` uses that tuple to decide "meta or child tool".
+3. Write `def _foo(args, manager, settings, suggest_fn)` returning `_text(...)` or `_error(...)`
+   and register it in `_HANDLERS`. Read `manager.status()`/`manager.children()`; never touch
+   `manager._children` (the accessor exists precisely so `proxy.py` does not).
+4. If the tool can change the set of active servers, do nothing extra: `_tools_call()` compares
+   `_active_names()` before and after and queues `notifications/tools/list_changed`
+   (`proxy.py:210-223`).
+5. Test it in `tests/test_proxy.py` at the JSON-RPC level, not through the handler function.
+
+Rule: a meta handler must never raise. `handle()` wraps everything in `try/except` and turns a
+failure into an `isError` tool result, because a protocol-level crash kills the client session.
+
+### Adding a client adapter
+
+1. `CLIENTS` in `ocmcp/discovery.py:166` — append the name; `detect()` and `import`/`export`
+   iterate it in this order, which is also the merge order.
+2. `_CLIENT_TABLE` (`:169`) — the keys that hold the `{name: spec}` map inside that client's
+   document (`("mcp", "servers")` for OpenCode, `("mcpServers",)` for Claude/Cursor/Gemini,
+   `("servers",)` for VS Code, `("context_servers",)` for Zed, `("mcp_servers",)` for Codex).
+3. `client_paths(client, start=None)` (`:195`) — candidate paths in priority order, first
+   existing wins. Keep platform-specific candidates conditional (the Windows `%APPDATA%` Claude
+   path is appended only when `_appdata()` is not `None`) and add a test asserting the Linux path
+   count stays stable.
+4. Import: `import_servers(client, path)` (`:346`) — flat `{name: {command, args, env}}`
+   documents go through `_import_simple`; a different shape gets its own `_import_<client>`
+   (see `_import_zed`, `_import_codex`). Output must be the `_normalise_spec` shape:
+   `{"command": [argv...], "env": {}, "cwd": None, "url": None}`.
+5. Export: `export_config()` (`:428`) returns a *partial document* for JSON clients and a TOML
+   string for Codex; `_export_entry()` (`:408`) is where the per-client entry shape lives
+   (`type: "stdio"` for VS Code, `type: "local"` + `enabled` for OpenCode, `command: {path, args}`
+   for Zed).
+6. Writing: `write_config(client, path, payload)` (`:621`) merges, backs up, and only allows the
+   paths it is allowed to touch (Codex: `~/.codex/config.toml`). Never add a code path that
+   rewrites an `opencode.json` as a servers document — `import` refuses that on purpose.
+7. Tests: one assertion in `tests/test_discovery.py` (paths + import/export round trip) and one
+   in `tests/test_cli_v5.py` (`export --to <client> | python3 -m json.tool`).
+
+### Adding a proc backend
+
+1. `backend()` (`ocmcp/procs.py:73`) resolves the platform per call, never at import: importing
+   the module must not touch `/proc`, `ctypes.windll` or run `subprocess`.
+2. `iter_processes()` (`:311`) dispatches to `_iter_linux()` / `_iter_darwin()` /
+   `_iter_win32()`. A new backend is `_iter_<name>()` returning `list[ProcInfo]`, raising
+   `RuntimeError("unsupported platform")` only when actually used.
+3. `ProcInfo` carries `pid, ppid, argv, state, rss_kb` and **no pgid**: `proc_table_via_procs()`
+   in the CLI re-derives the group with `os.getpgid()` precisely because of that
+   (`oc-mcp:1682-1690`). Keep it that way or the dict view breaks `kill_tree()`.
+4. A pid that vanishes mid-scan is skipped, never fatal; `state` may be `""` when the platform
+   does not expose it (darwin). Document the approximation in the module docstring — `argv` on
+   macOS is split on whitespace and is therefore lossy.
+5. `descendants(pid)` and `kill_tree(pid, grace=3.0)` build on the table; test both in
+   `tests/test_procs.py` with a real `sleep` child, and assert that `oc-mcp`'s own ancestor chain
+   and `opencode` are never kill targets.
+
+### Rule: one scoring implementation
+
+`suggest()` in the CLI is the only matcher. The plugin calls `oc-mcp suggest --json --top 1`; the
+proxy passes the same function into `ProxyServer(suggest_fn=...)` for `mcp_search`. Two
+implementations would drift and the numbers in `stats` (false activations) would stop meaning
+anything. If scoring must change, change `suggest()`/`fold()`/`tok_match()` and re-run the
+30-sentence corpus — never add a second matcher to a client, a plugin or `meta.py`. The negative
+keyword filter is the one documented exception, and it is data (`intents/*.json`), applied by the
+plugin.
+
+### Measured claim
+
+`tests/bench_tokens.py` computes chars/4 for the six meta-tools versus the `tools/list` of 12
+fake servers and prints the ratio. The README quotes its output with the measurement date. If you
+change `META_TOOLS` descriptions or add client entries, re-run it and update the README line —
+an unmeasured number in the docs is a bug.
+

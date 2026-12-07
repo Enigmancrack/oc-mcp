@@ -22,6 +22,13 @@ Commands:
   oc-mcp reconcile [--dry-run] [--json]
   oc-mcp ps [--json] / trace <name>
   oc-mcp doctor [--json] / stats / reap / prune / init [--project]
+
+Universal gateway (v5) — one stdio proxy for any MCP client:
+  oc-mcp proxy [--servers PATH] [--max-children N] [--call-timeout SEC]
+  oc-mcp import [--from CLIENT] [--file PATH] [--write] [--force] [--json]
+  oc-mcp export [--to CLIENT] [--file PATH] [--servers PATH] [--write] [--json]
+  oc-mcp clients [--json]           detected client configs + proxy/direct state
+  oc-mcp mode [opencode|proxy|hybrid]
 """
 
 from __future__ import annotations
@@ -42,7 +49,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import NoReturn
 
-VERSION = "4.2.0"
+VERSION = "5.0.0"
 
 HOME = Path.home()
 CONFIG = Path(os.environ.get("OC_MCP_CONFIG") or HOME / ".config/opencode/opencode.json")
@@ -1089,6 +1096,9 @@ def doctor() -> tuple[int, dict]:
     warnings = engine_warnings(engines)
     if mirrored_warning:
         warnings.append(mirrored_warning)
+    # v5: report-only proxy checks. They never enter `problems`, so rc and the
+    # blocking count stay exactly as before on a machine without proxy config.
+    warnings.extend(proxy_warnings())
     # An extra engine matters when it actually runs servers from this config; a
     # bare second engine is reported (warnings + engines) but is not a state lie.
     if engines:
@@ -1277,6 +1287,337 @@ def cmd_prune(quiet: bool) -> int:
     return 0
 
 
+def cmd_proxy(servers_path: str | None, max_children: int,
+              call_timeout: float) -> int:
+    """One stdio MCP server that spawns child servers only when activated."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from ocmcp.proxy import build_server, serve
+
+    if max_children < 1:
+        fail("--max-children must be >= 1")
+    if call_timeout <= 0:
+        fail("--call-timeout must be > 0")
+    path = Path(servers_path).expanduser() if servers_path else None
+    if path is not None and not path.is_file():
+        fail(f"server config not found: {path}")
+    try:
+        server = build_server(path, max_children=max_children,
+                              call_timeout=call_timeout, state_dir=STATE)
+    except (OSError, ValueError) as exc:
+        fail(str(exc))
+    return serve(server)
+
+
+# ---------------------------------------------------------------- v5 client surface
+#
+# `import`/`export`/`clients` are thin shells around ocmcp.discovery; `mode` only
+# persists a preference. Nothing here changes what the pre-v5 commands do: a
+# settings file without "mode" behaves exactly like the deny-rule policy.
+
+MODE_VALUES = ("opencode", "proxy", "hybrid")
+MODE_DEFAULT = "opencode"
+
+
+def _discovery():
+    """Import ``ocmcp.discovery`` from the checkout or from the installed lib dir."""
+    try:
+        from ocmcp import discovery
+        return discovery
+    except ImportError as exc:  # only the package itself may be missing
+        if getattr(exc, "name", None) not in ("ocmcp", "ocmcp.discovery"):
+            raise
+    for candidate in (Path(__file__).resolve().parent, HOME / ".local/lib/oc-mcp"):
+        if str(candidate) not in sys.path:
+            sys.path.insert(0, str(candidate))
+    from ocmcp import discovery
+    return discovery
+
+
+def current_mode() -> str:
+    """Persisted v5 mode; a missing or invalid value means today's behaviour."""
+    try:
+        data = json.loads(SETTINGS.read_text())
+    except (OSError, json.JSONDecodeError):
+        return MODE_DEFAULT
+    if not isinstance(data, dict):
+        return MODE_DEFAULT
+    value = str(data.get("mode") or "").strip().lower()
+    return value if value in MODE_VALUES else MODE_DEFAULT
+
+
+def _servers_target(discovery) -> Path:
+    """Where `import --write` lands: --file > $OC_MCP_SERVERS > servers.json."""
+    env = os.environ.get("OC_MCP_SERVERS")
+    return Path(env).expanduser() if env else Path(discovery.SERVERS_FILE)
+
+
+def _is_proxy_entry(name: str, spec: object) -> bool:
+    """True for the single `oc-mcp proxy` entry inside a client document."""
+    if str(name) != "oc-mcp" or not isinstance(spec, dict):
+        return False
+    command = spec.get("command")
+    first = command[0] if isinstance(command, list) and command else command
+    if not isinstance(first, str):
+        return False
+    return os.path.basename(first.replace("\\", "/")).lower().startswith("oc-mcp")
+
+
+def _entry_label(spec: object) -> str:
+    if not isinstance(spec, dict):
+        return "-"
+    url = spec.get("url")
+    if isinstance(url, str) and url:
+        return f"url {url}"
+    command = spec.get("command")
+    if isinstance(command, list):
+        return " ".join(str(part) for part in command) or "-"
+    return str(command or "-")
+
+
+def infer_client(discovery) -> str:
+    """Guess the client we are running inside, else the first detected config."""
+    env = os.environ
+    if env.get("CURSOR_TRACE_ID"):
+        return "cursor"
+    if env.get("TERM_PROGRAM", "").strip().lower() == "vscode" or env.get("VSCODE_PID"):
+        return "vscode"
+    if env.get("CLAUDECODE") or env.get("CLAUDE_CONFIG_DIR"):
+        return "claude"
+    if env.get("CODEX_HOME") or env.get("CODEX_SANDBOX"):
+        return "codex"
+    if env.get("GEMINI_CLI") or env.get("GEMINI_CONFIG_DIR"):
+        return "gemini"
+    if env.get("OPENCODE_SESSION_ID") or env.get("OPENCODE_CONFIG"):
+        return "opencode"
+    detected = discovery.detect()
+    return detected[0][0] if detected else "generic"
+
+
+def cmd_export(to_client: str | None, file_path: str | None, servers_path: str | None,
+               write: bool, as_json: bool) -> int:
+    """Print (default) or write the client config with one `oc-mcp` proxy entry."""
+    discovery = _discovery()
+    client = (to_client or infer_client(discovery)).strip()
+    if client not in discovery.CLIENTS:
+        fail(f"unknown client '{client}' "
+             f"(expected one of {', '.join(discovery.CLIENTS)})", 2)
+    servers = Path(servers_path).expanduser() if servers_path else None
+    try:
+        payload = discovery.export_config(client, servers_path=servers)
+    except ValueError as exc:
+        fail(str(exc), 2)
+
+    if isinstance(payload, str):
+        print(json.dumps(payload) if as_json else payload,
+              end="" if payload.endswith("\n") and not as_json else "\n")
+    else:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+
+    if write:
+        if file_path:
+            target = Path(file_path).expanduser()
+        else:
+            candidates = discovery.client_paths(client)
+            if not candidates:
+                fail(f"--file is required for '{client}' (no default config path)", 2)
+            target = candidates[0]
+        try:
+            written = discovery.write_config(client, target, payload)
+        except (OSError, ValueError, TypeError) as exc:
+            fail(f"cannot write {target}: {exc}", 2)
+        print(f"wrote {written}", file=sys.stderr if as_json else sys.stdout)
+    return 0
+
+
+def cmd_import(from_client: str | None, file_path: str | None, write: bool,
+               force: bool, as_json: bool) -> int:
+    """Read client config(s) into the servers document; writes only with --write."""
+    discovery = _discovery()
+    if from_client and from_client not in discovery.CLIENTS:
+        fail(f"unknown client '{from_client}' "
+             f"(expected one of {', '.join(discovery.CLIENTS)})", 2)
+    if from_client:
+        clients = [from_client]
+    else:
+        clients = [client for client, _path in discovery.detect()]
+        if not clients:
+            fail("no client config detected — pass --from CLIENT", 2)
+
+    merged: dict = {}
+    sources: list[dict] = []
+    for client in clients:
+        path = None
+        for candidate in discovery.client_paths(client):
+            if candidate.is_file():
+                path = candidate
+                break
+        if path is None:
+            if from_client:
+                if client == "generic":
+                    fail("client 'generic' has no default config path — "
+                         "import from a named client (see `oc-mcp clients`)", 2)
+                looked = ", ".join(str(p) for p in discovery.client_paths(client)) or "no path"
+                fail(f"no {client} config found (looked in: {looked})", 2)
+            continue
+        try:
+            incoming = discovery.import_servers(client, path)
+        except (OSError, ValueError) as exc:
+            fail(f"cannot read {path}: {exc}", 2)
+        merged, report = discovery.merge_servers(merged, incoming, overwrite=force)
+        sources.append({
+            "client": client,
+            "path": str(path),
+            "added": report["added"],
+            "overwritten": report["overwritten"],
+            "skipped": report["skipped"],
+        })
+
+    if not merged:
+        fail(f"no servers found in {', '.join(clients)}", 2)
+
+    written = None
+    if write:
+        target = Path(file_path).expanduser() if file_path else _servers_target(discovery)
+        existing: dict = {}
+        if target.is_file():
+            try:
+                loaded = json.loads(target.read_text())
+            except (OSError, json.JSONDecodeError):
+                loaded = {}
+            if isinstance(loaded, dict) and "mcp" in loaded:
+                fail(f"refusing to write an opencode.json as servers.json: {target}", 2)
+            if isinstance(loaded, dict):
+                existing = loaded
+        # Existing names are kept unless --force; unrelated entries always survive.
+        merged, _report = discovery.merge_servers(existing, merged, overwrite=force)
+        try:
+            written = discovery.save_servers(merged, target)
+        except OSError as exc:
+            fail(f"cannot write {target}: {exc}", 2)
+
+    if as_json:
+        print(json.dumps(merged, indent=2, ensure_ascii=False))
+        if written is not None:
+            print(f"wrote {written}", file=sys.stderr)
+        else:
+            print("dry run: no file written (use --write)", file=sys.stderr)
+        return 0
+    for source in sources:
+        print(f"{source['client']:8} {source['path']}  "
+              f"+{len(source['added'])} ~{len(source['overwritten'])} "
+              f"={len(source['skipped'])}")
+    print(f"servers: {len(merged)}")
+    for name, spec in merged.items():
+        print(f"  {name:16} {_entry_label(spec)}")
+    if written is not None:
+        print(f"wrote {written}")
+    else:
+        print("dry run: no file written (use --write)")
+    return 0
+
+
+def cmd_clients(as_json: bool) -> int:
+    """Detected client configs: does each have our proxy entry, and direct entries?"""
+    discovery = _discovery()
+    rows = []
+    for client in discovery.CLIENTS:
+        if client == "generic":
+            continue  # no default path; reachable via --from/--to/--file
+        candidates = discovery.client_paths(client)
+        path = next((c for c in candidates if c.is_file()),
+                    candidates[0] if candidates else None)
+        exists = bool(path is not None and path.is_file())
+        proxy = False
+        direct: list[str] = []
+        if exists:
+            try:
+                entries = discovery.import_servers(client, path)
+            except (OSError, ValueError):
+                entries = {}
+            proxy = any(_is_proxy_entry(name, spec) for name, spec in entries.items())
+            direct = sorted(name for name, spec in entries.items()
+                            if not _is_proxy_entry(name, spec))
+        rows.append({
+            "client": client,
+            "path": str(path) if path is not None else None,
+            "exists": exists,
+            "proxy": proxy,
+            "direct": direct,
+        })
+    if as_json:
+        print(json.dumps({"clients": rows}, indent=2))
+        return 0
+    for row in rows:
+        print(f"{row['client']:9} {'yes' if row['exists'] else 'no ':3} "
+              f"proxy={'yes' if row['proxy'] else 'no ':3} "
+              f"direct={','.join(row['direct']) or '-':24} {row['path'] or '-'}")
+    return 0
+
+
+def cmd_mode(value: str | None) -> int:
+    """Show or persist the v5 mode; `proxy`/`hybrid` also print the client snippet."""
+    if value is None:
+        print(current_mode())
+        return 0
+    mode = value.strip().lower()
+    if mode not in MODE_VALUES:
+        fail(f"unknown mode '{value}' (expected one of {', '.join(MODE_VALUES)})", 2)
+    save_settings({"mode": mode})
+    if mode == "opencode":
+        print("mode: opencode — per-server deny rules in opencode.json, no proxy process")
+        return 0
+    if mode == "proxy":
+        return cmd_export(None, None, None, False, False)
+    cmd_policy()
+    print()
+    return cmd_export(None, None, None, False, False)
+
+
+def proxy_warnings() -> list[str]:
+    """Report-only v5 checks: duplicate exposure and remote servers in the proxy file.
+
+    Never raises: an unreadable or foreign config degrades to silence, so a machine
+    without proxy config keeps exactly the pre-v5 doctor output.
+    """
+    found: list[str] = []
+    try:
+        discovery = _discovery()
+        detected = discovery.detect()
+    except Exception:
+        return found
+    for client, path in detected:
+        try:
+            entries = discovery.import_servers(client, path)
+        except Exception:
+            continue
+        if not any(_is_proxy_entry(name, spec) for name, spec in entries.items()):
+            continue
+        for name in sorted(entries):
+            if _is_proxy_entry(name, entries[name]):
+                continue
+            found.append(
+                f"duplicate exposure: {path} defines '{name}' directly while the "
+                "oc-mcp proxy also serves it — remove one of the two entries"
+            )
+    try:
+        target = _servers_target(discovery)
+        if target.is_file():
+            data = json.loads(target.read_text())
+            servers = data.get("mcp", {}).get("servers") if isinstance(data, dict) else None
+            if not isinstance(servers, dict) and isinstance(data, dict):
+                servers = data
+            for name, spec in (servers or {}).items():
+                url = spec.get("url") if isinstance(spec, dict) else None
+                if isinstance(url, str) and url:
+                    found.append(
+                        f"remote MCP not supported by proxy yet: '{name}' ({url}) "
+                        f"in {target}"
+                    )
+    except Exception:
+        pass
+    return list(dict.fromkeys(found))
+
+
 def human_ttl(seconds: int) -> str:
     for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
         if seconds >= size and seconds % size == 0:
@@ -1339,8 +1680,43 @@ def proc_info(pid: int) -> dict | None:
         return None
 
 
-def proc_table() -> dict[int, dict]:
+def proc_table_via_procs() -> dict[int, dict] | None:
+    """dict view of ocmcp.procs.iter_processes(); None = use the /proc scan.
+
+    Callers below read pid/ppid/pgid/argv/state/rss_kb, while ProcInfo carries
+    no pgid — so the group is re-derived with os.getpgid(). Any missing piece
+    (non-Linux backend, unsupported platform, a pid that vanished mid-scan)
+    returns None instead of a partial table: a dict without "pgid" would
+    KeyError in kill_tree().
+    """
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from ocmcp import procs as backend
+    except ImportError:
+        return None
+    try:
+        if backend.backend() != "linux":
+            return None
+        rows = backend.iter_processes()
+    except (RuntimeError, OSError):
+        return None
     table: dict[int, dict] = {}
+    for info in rows:
+        try:
+            pgid = os.getpgid(info.pid)
+        except OSError:
+            return None
+        table[info.pid] = {"pid": info.pid, "argv": list(info.argv),
+                           "state": info.state, "ppid": info.ppid,
+                           "pgid": pgid, "rss_kb": info.rss_kb}
+    return table
+
+
+def proc_table() -> dict[int, dict]:
+    table = proc_table_via_procs()
+    if table is not None:
+        return table
+    table = {}
     try:
         entries = os.listdir("/proc")
     except OSError:
@@ -2046,7 +2422,7 @@ def _add_globals(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> tuple[Parser, dict[str, argparse.ArgumentParser]]:
     parser = Parser(prog="oc-mcp", description="MCP servers connected but inactive.")
     _add_globals(parser)
-    parser.add_argument("-V", "--version", action="version", version=f"oc-mcp {VERSION}")
+    parser.add_argument("-V", "--version", action="version", version=VERSION)
     subs = parser.add_subparsers(dest="command", metavar="<command>")
 
     def sub(name: str, help_text: str) -> argparse.ArgumentParser:
@@ -2118,6 +2494,39 @@ def build_parser() -> tuple[Parser, dict[str, argparse.ArgumentParser]]:
     sp.add_argument("--json", action="store_true")
     sub("reap", "hide servers whose expiry passed")
     sub("prune", "rotate log, drop old backups")
+    sp = sub("proxy", "one stdio MCP server fronting child servers lazily")
+    sp.add_argument("--servers", metavar="PATH", default=None,
+                    help="servers.json to use (default: discovery order)")
+    sp.add_argument("--max-children", type=int, default=8, metavar="N",
+                    help="cap on simultaneously active servers (default 8)")
+    sp.add_argument("--call-timeout", type=float, default=120.0, metavar="SEC",
+                    help="per-tool timeout in seconds (default 120)")
+    sp = sub("import", "read client configs into the oc-mcp servers document")
+    sp.add_argument("--from", dest="from_client", metavar="CLIENT", default=None,
+                    help="client to read (default: every detected client, CLIENTS order)")
+    sp.add_argument("--file", metavar="PATH", default=None,
+                    help="servers.json to write with --write (default: $OC_MCP_SERVERS "
+                         "or ~/.config/oc-mcp/servers.json)")
+    sp.add_argument("--write", action="store_true",
+                    help="write the servers document (default: print only)")
+    sp.add_argument("--force", action="store_true",
+                    help="overwrite names already present instead of keeping them")
+    sp.add_argument("--json", action="store_true", help="print the servers document as JSON")
+    sp = sub("export", "print or write a client config with the single oc-mcp proxy entry")
+    sp.add_argument("--to", dest="to_client", metavar="CLIENT", default=None,
+                    help="target client (default: inferred from the environment, else generic)")
+    sp.add_argument("--file", metavar="PATH", default=None,
+                    help="client config to write with --write (default: client's own path)")
+    sp.add_argument("--servers", metavar="PATH", default=None,
+                    help="bake --servers PATH into the generated proxy entry")
+    sp.add_argument("--write", action="store_true",
+                    help="merge the entry into the client config (default: print only)")
+    sp.add_argument("--json", action="store_true", help="machine-readable output")
+    sp = sub("clients", "detected client configs: proxy entry, direct entries")
+    sp.add_argument("--json", action="store_true")
+    sp = sub("mode", "opencode (deny rules, default) | proxy | hybrid")
+    sp.add_argument("value", nargs="?", default=None, metavar="mode",
+                    help="opencode|proxy|hybrid (omit to print the current mode)")
     sp = sub("connect", "removed — use `on`")
     sp.add_argument("names", nargs="*", metavar="name")
     sp.add_argument("--all", action="store_true", dest="all_names")
@@ -2210,6 +2619,18 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_reap(skip, quiet)
     if cmd == "prune":
         return cmd_prune(quiet)
+    if cmd == "proxy":
+        return cmd_proxy(args.servers, args.max_children, args.call_timeout)
+    if cmd == "import":
+        return cmd_import(args.from_client, args.file, bool(args.write),
+                          bool(args.force), bool(args.json))
+    if cmd == "export":
+        return cmd_export(args.to_client, args.file, args.servers,
+                          bool(args.write), bool(args.json))
+    if cmd == "clients":
+        return cmd_clients(bool(args.json))
+    if cmd == "mode":
+        return cmd_mode(args.value)
     if cmd in ("connect", "disconnect"):
         fail(f"{cmd} was removed in oc-mcp v2 — hint: use `on` / `off` "
              "(every server stays connected; activation only toggles a deny rule)", 2)

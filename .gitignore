@@ -1,10 +1,18 @@
+# Byte-compiled / caches
 __pycache__/
 *.pyc
 *.tmp
+
+# Build artefacts (uv build / hatchling / setuptools)
+build/
+dist/
+*.egg-info/
+
+# Generated at build time by hatch force-include: the packaged copy of ./oc-mcp
+ocmcp/_cli.py
+
+# Tooling state that is machine-local, not part of the source
 .venv/
 node_modules/
 package-lock.json
-package.json
-package-lock.json
 CONTRACT.md
-oc-mcp.orig

@@ -298,6 +298,43 @@ else
     fail "tsc" "$(head -3 "$T/tsc.log" | tr '\n' ' ')"
 fi
 
+# --- 16-19. v5 client surface: import / export / clients ------------------------------
+# Appended for Wave 3 (v5). Every command runs against a throwaway HOME so the
+# client configs under test are seeded fixtures, never the operator's.
+echo "== 10. v5 client surface: export / clients / import"
+V5H="$T/v5home"
+mkdir -p "$V5H/.config/opencode"
+cat > "$V5H/.config/opencode/opencode.json" <<'JSON'
+{"mcp": {"servers": {"v5-fs": {"type": "local", "command": ["/bin/true"]}}}}
+JSON
+
+if ( export HOME="$V5H"; set -o pipefail
+     cli export --to claude 2> "$T/v5-export.err" | "$PY" -m json.tool > /dev/null ); then
+    pass "export --to claude | json.tool (one oc-mcp proxy entry)"
+else
+    fail "export --to claude | json.tool" "rc=$? $(head -c 160 "$T/v5-export.err")"
+fi
+
+if ( export HOME="$V5H"; set -o pipefail
+     cli clients --json 2> "$T/v5-clients.err" | "$PY" -m json.tool > /dev/null ); then
+    pass "clients --json | json.tool"
+else
+    fail "clients --json | json.tool" "rc=$? $(head -c 160 "$T/v5-clients.err")"
+fi
+
+if ( export HOME="$V5H"; set -o pipefail
+     cli import --from opencode --json 2> "$T/v5-import.err" | "$PY" -m json.tool > /dev/null ); then
+    pass "import --from opencode --json | json.tool"
+else
+    fail "import --from opencode --json | json.tool" "rc=$? $(head -c 160 "$T/v5-import.err")"
+fi
+
+if [ ! -f "$V5H/.config/oc-mcp/servers.json" ]; then
+    pass "import without --write wrote nothing"
+else
+    fail "import without --write wrote servers.json" "$V5H/.config/oc-mcp/servers.json"
+fi
+
 echo
 if [ "$FAIL" -eq 0 ]; then
     printf 'acceptance: %d/%d PASS — rc=0\n' "$PASS" "$((PASS + FAIL))"

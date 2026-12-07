@@ -1,5 +1,6 @@
 name: Bug report
-description: Something in oc-mcp, the plugin or the installer misbehaved
+description: Something in oc-mcp, the proxy, the plugin or the installer misbehaved
+title: "[bug] "
 labels: [bug]
 body:
   - type: markdown
@@ -7,6 +8,10 @@ body:
       value: |
         Thanks. Please run `oc-mcp doctor --json` and `oc-mcp status --json` first — they answer
         most questions about hidden vs connected vs stopped servers.
+
+        **Do not paste tokens, API keys or full config dumps.** Redact secrets before pasting;
+        if the issue is a suspected vulnerability, use
+        [SECURITY.md](../blob/main/SECURITY.md) instead of a public issue.
   - type: textarea
     id: what
     attributes:
@@ -20,29 +25,86 @@ body:
       label: What you expected
     validations:
       required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: The exact commands, in order. A missing step is the usual reason a bug cannot be reproduced.
+      placeholder: |
+        1. oc-mcp init
+        2. oc-mcp on github
+        3. ...
+      render: shell
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Which mode
+      description: Output of `oc-mcp mode` — the proxy path and the deny-rule path fail differently.
+      options:
+        - opencode (deny rules, default)
+        - proxy
+        - hybrid
+        - not installed / not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where
+      description: The piece that misbehaved.
+      options:
+        - CLI (oc-mcp ...)
+        - proxy (oc-mcp proxy / proxy meta-tools)
+        - OpenCode plugin (activator, reaper)
+        - install.sh / pipx / uv tool
+        - import / export to another client
+        - docs
+    validations:
+      required: true
   - type: input
     id: version
     attributes:
       label: oc-mcp version
       description: output of `oc-mcp --version`
-      placeholder: oc-mcp 3.1.0
+      placeholder: oc-mcp 5.0.0
+    validations:
+      required: true
+  - type: input
+    id: python
+    attributes:
+      label: Python version and OS
+      description: output of `python3 -VV` and `uname -a` (or the Windows version)
+      placeholder: "Python 3.12.7 / Linux 6.11 x86_64"
     validations:
       required: true
   - type: input
     id: opencode
     attributes:
       label: OpenCode version
+      description: Only if the plugin or the deny-rule mode is involved.
       placeholder: 2.4.5
-    validations:
-      required: true
   - type: textarea
     id: doctor
     attributes:
       label: doctor output
+      description: "`oc-mcp doctor --json` — redact secrets."
       render: json
   - type: textarea
     id: logs
     attributes:
       label: Relevant log lines
-      description: /tmp/oc-mcp-activator.log, `journalctl --user -u oc-mcp-reaper`, or the CLI output
+      description: /tmp/oc-mcp-activator.log, `journalctl --user -u oc-mcp-reaper`, the child stderr log under `~/.local/state/oc-mcp/`, or the CLI output
       render: text
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I removed tokens, keys and other secrets from everything pasted above
+          required: true
+        - label: This is not a security vulnerability (those go through SECURITY.md)
+          required: true
+        - label: I searched existing issues for the same symptom
+          required: true
