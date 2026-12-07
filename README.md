@@ -42,6 +42,29 @@ of every server that should be stopped, and it is called automatically at the en
 `auto`, `reap`, and from the systemd unit every minute. Nothing in this repo now claims a server
 is down without checking `/proc`.
 
+## When something else also writes the config
+
+`oc-mcp` owns exactly two things inside `opencode.json`: the `{"action":"<server>_*"}` deny rules
+and `mcp.servers.<name>.disabled`. Nothing else. If another tool of yours also mirrors
+configuration into that file — a dotfile manager, a template renderer, a doctrine/assert script
+that re-applies a snapshot — it can silently undo the gate: `on` reports success, the server is
+hidden again a second later, and the tool looks broken.
+
+Symptom and cure:
+
+```bash
+oc-mcp on foo --keep          # works
+oc-mcp list --short           # a second later foo is off again -> another writer won
+oc-mcp doctor                 # "manifest mirrors mcp.servers.* — a later merge would revert"
+```
+
+Two ways out, both fine:
+
+- keep `mcp.*` out of the other tool's snapshot (one writer per config key — the cleanest), or
+- point `oc-mcp` at its own file with `OC_MCP_CONFIG`, so the two never touch the same bytes.
+
+`oc-mcp doctor` reads an optional manifest (`OC_MCP_MANIFEST`) purely to warn about exactly this.
+
 ## Install
 
 ```bash
@@ -289,7 +312,7 @@ touch the copy in the other.
 ## Tests
 
 ```bash
-python3 tests/test_oc_mcp.py                 # 86 unit/CLI tests, temp dirs only
+python3 tests/test_oc_mcp.py                 # 89 unit/CLI tests, temp dirs only
 bash tests/accept.sh                        # acceptance gates (help, doctor, lock, hygiene, ...)
 bash tests/foreign_proof.sh                 # any MCP server, no intent map, no leaks
 bash tests/zombie_proof.sh                  # TERM-ignoring fake server must die by SIGKILL
@@ -299,7 +322,9 @@ node_modules/.bin/tsc --noEmit --strict --target es2022 --module commonjs --type
 
 The suite includes a 30-sentence corpus (15 must arm the right server at top-1, 15 must stay
 inactive) and the proofs above. CI runs the same commands on Python 3.10, 3.12 and 3.13 plus the
-plugin job.
+plugin job. `accept.sh` also diffs `$HOME` before and after the run to prove nothing outside the
+temp dir was written; if a dotfile manager or a second config writer fires mid-run, re-run with
+`OC_MCP_ACCEPT_IGNORE_HOME=1`.
 
 ## Handoff / internals
 

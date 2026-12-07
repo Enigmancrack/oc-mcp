@@ -42,7 +42,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import NoReturn
 
-VERSION = "4.1.1"
+VERSION = "4.2.0"
 
 HOME = Path.home()
 CONFIG = Path(os.environ.get("OC_MCP_CONFIG") or HOME / ".config/opencode/opencode.json")
@@ -1004,6 +1004,7 @@ def reaper_deployed() -> bool:
 
 def doctor() -> tuple[int, dict]:
     problems: list[str] = []
+    mirrored_warning = ""
     live, err = try_load(CONFIG)
     if err == "missing":
         problems.append(f"missing config: {CONFIG}")
@@ -1041,6 +1042,28 @@ def doctor() -> tuple[int, dict]:
         if drift:
             problems.append(f"permission drift live vs manifest: {sorted(drift)}")
 
+        # A snapshot that carries `mcp` or `mcp.servers.*.disabled` gets merged back
+        # into opencode.json by whatever mirrors the manifest (apply/restore), and
+        # `disabled: true` returns within a second — every `oc-mcp on` silently
+        # reverts. Warn, because only the user knows whether that mirror runs.
+        if isinstance(mcfg, dict):
+            mirrored = sorted(
+                str(k)
+                for k, v in mcfg.items()
+                if str(k) == "mcp"
+                or (
+                    str(k).startswith("mcp.servers.")
+                    and isinstance(v, dict)
+                    and "disabled" in v
+                )
+            )
+            if mirrored:
+                mirrored_warning = (
+                    f"manifest mirrors {', '.join(mirrored)} — a later merge would "
+                    "revert `oc-mcp on`; keep mcp.* out of the snapshot "
+                    "(one writer per config key)"
+                )
+
     now = int(time.time())
     pending = []
     for name, ts in sorted(expiry.items()):
@@ -1064,6 +1087,8 @@ def doctor() -> tuple[int, dict]:
         )
     engines = engine_rows(procs)
     warnings = engine_warnings(engines)
+    if mirrored_warning:
+        warnings.append(mirrored_warning)
     # An extra engine matters when it actually runs servers from this config; a
     # bare second engine is reported (warnings + engines) but is not a state lie.
     if engines:

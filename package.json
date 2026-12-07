@@ -1,19 +1,35 @@
 {
   "name": "oc-mcp",
-  "version": "1.0.0",
-  "description": "Every configured MCP server stays **connected**; only the core three are **visible**. A permission rule `{\"action\":\"<server>_*\",\"resource\":\"*\",\"effect\":\"deny\"}` strips a server's tools *and* its instruction block from the model context, while the stdio process and its session state stay warm. Activating = removing the rule + `opencode reload` (~0.3 s); the process never restarts.",
-  "main": "index.js",
-  "directories": {
-    "doc": "docs",
-    "test": "tests"
+  "version": "4.2.0",
+  "description": "Keeps every MCP server out of the model context and brings back only the one the current request needs (OpenCode policy layer: permission deny + lazy stop).",
+  "license": "MIT",
+  "bin": {
+    "oc-mcp": "oc-mcp"
+  },
+  "files": [
+    "oc-mcp",
+    "plugin/",
+    "intents/",
+    "systemd/",
+    "install.sh"
+  ],
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "opencode",
+    "context",
+    "lazy",
+    "agent"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Enigmancrack/oc-mcp.git"
+  },
+  "engines": {
+    "python": ">=3.10"
   },
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
-  },
-  "keywords": [],
-  "type": "commonjs",
-  "devDependencies": {
-    "@types/node": "^26.6.11",
-    "typescript": "^5.9.3"
+    "test": "python3 tests/test_oc_mcp.py",
+    "test:accept": "bash tests/accept.sh"
   }
 }

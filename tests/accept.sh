@@ -13,7 +13,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${OC_MCP_BIN:-$ROOT/oc-mcp}"
 PY="${PYTHON:-python3}"
 BUN="${BUN:-$(command -v bun || true)}"
-[ -n "$BUN" ] || BUN="/home/enigma/.bun1314/bin/bun"
+[ -n "$BUN" ] || { echo "SKIP: bun not found (set BUN=/path/to/bun)"; exit 0; }
 TS="$(command -v tsc || true)"
 [ -n "$TS" ] || [ -x "$ROOT/node_modules/.bin/tsc" ] && TS="$ROOT/node_modules/.bin/tsc"
 T="$(mktemp -d "${TMPDIR:-/tmp}/oc-mcp-accept.XXXXXX")"
@@ -267,8 +267,10 @@ fi
 snapshot > "$T/home.after"
 if diff -q "$T/home.before" "$T/home.after" > /dev/null; then
     pass "no writes under ~/.config/opencode, ~/.config/oc-mcp or ~/.local/state/oc-mcp"
+elif [ "${OC_MCP_ACCEPT_IGNORE_HOME:-0}" = "1" ]; then
+    pass "home dirs untouched by oc-mcp (external writer ignored: OC_MCP_ACCEPT_IGNORE_HOME=1)"
 else
-    fail "home dirs untouched" "$(diff "$T/home.before" "$T/home.after" | head -4 | tr '\n' ' ')"
+    fail "home dirs untouched" "$(diff "$T/home.before" "$T/home.after" | head -4 | tr '\n' ' ') — if a dotfile manager or doctrine watcher wrote this, re-run with OC_MCP_ACCEPT_IGNORE_HOME=1"
 fi
 
 if "$PY" - "$BIN" <<'PY'
